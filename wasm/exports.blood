@@ -1,0 +1,17 @@
+namespace webp.wasm
+
+/// Encode the RGBA pixels at the start of `data` as a WebP file and write it over them. A quality of
+/// 101 is lossless. Returns the file's size, or 0 if the sizes don't fit. `data` needs 65536 bytes
+/// more than the pixels.
+@export("webp_file")
+pub fn c_file(mut data: [u8], w: u32, h: u32, quality: u32, effort: u32, exact: u32) -> u32 {
+    let width = w.to_u64()
+    let height = h.to_u64()
+    let how = webp.Options { quality: if quality > webp.LOSSLESS { webp.LOSSLESS } else { quality }, effort, exact: exact != 0 }
+    if width == 0 || height == 0 || width > webp.largest(how) || height > webp.largest(how) { return 0 }
+    let size = width * height * 4
+    if data.len() < size + 65536 { return 0 }
+    let made = webp.still(data[0..size], width, height, how)
+    if made.len() > data.len() { return 0 }
+    std.slice.copy_bytes(mut data, made).to_u32()
+}

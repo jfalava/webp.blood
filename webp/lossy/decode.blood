@@ -1,0 +1,307 @@
+namespace webp
+
+priv fn pinned(v: i32, top: i32) -> u64 { (if v < 0 { 0i32 } else if v > top { top } else { v }).to_u64() }
+
+/// How many rows of macroblocks are kept while decoding.
+const ROWS_KEPT: u64 = 4
+
+/// From how many bytes on a picture counts as full of levels.
+const DENSE: u64 = 3000
+
+/// Copy `count` bytes from `from` to `to`, further up. The count is a multiple of 32.
+@overflow(wrap)
+priv fn move_up(mut px: [u8], to: u64, from: u64, count: u64) {
+    let i: u64 = 0
+    while i < count { std.simd.u8x32.store(std.simd.u8x32.load(px, from + i), mut px, to + i); i += 32 }
+}
+
+/// What the header says about all macroblocks, by segment where there are four of something. `steps` has
+/// those for the first and other levels of luma, of means and of chroma. `smooth` has the filter's
+/// strength, for macroblocks predicted as a whole and in parts.
+@derive(Copy)
+priv struct Look { across: u64, steps: [[i32; 6]; 4], smooth: [[u8; 2]; 4], simple: bool, filtered: bool, sharp: i32 }
+
+/// What it takes to read the macroblocks, beside the probabilities of levels.
+@derive(Copy)
+priv struct Rules { mapped: bool, tree: [u64; 3], skips: bool, skip_prob: u64, dense: bool }
+
+/// A macroblock as read. An `empty` one has no levels. `small` has the predictors of its 16 blocks unless it is predicted as a `whole`.
+/// `has` and `further` tell which blocks have levels, and which more than the first.
+@derive(Copy)
+priv struct Block { part: u8, empty: bool, whole: bool, mode: u8, colour: u8, has: u32, further: u32, small: [u8; 16] }
+
+/// A row of macroblocks, with the levels of those that have any, one after the other.
+priv struct Row { blocks: Vec<Block>, levels: Vec<[i16; 512]> }
+
+priv fn row_of(across: u64) -> Row {
+    Row { blocks: Vec.filled(across, Block { part: 0u8, empty: true, whole: true, mode: 0u8, colour: 0u8, has: 0, further: 0, small: [0u8; 16] }), levels: Vec.filled(across, [0i16; 512]) }
+}
+
+/// Where reading the predictors stands, and those of the blocks above.
+priv struct Guesses { from: Reader, above: Vec<u8> }
+
+/// Where reading the levels stands, and which blocks above have any.
+priv struct Amounts { from: Vec<Reader>, above: Vec<u32> }
+
+/// Read the predictors of a row.
+@overflow(wrap)
+priv fn read_guesses(data: [u8], rules: Rules, mut now: Guesses, mut row: Row) fails { Broken } {
+    let r = now.from
+    let left = [0u8; 4]
+    for mx in 0..row.blocks.len() {
+        let part = if !rules.mapped { 0u64 } else if bit(mut r, data, rules.tree[0]) { if bit(mut r, data, rules.tree[2]) { 3 } else { 2 } } else if bit(mut r, data, rules.tree[1]) { 1 } else { 0 }
+        let empty = rules.skips && bit(mut r, data, rules.skip_prob)
+        let whole = bit(mut r, data, 145)
+        let mode: u32 = 0
+        if whole {
+            mode = if bit(mut r, data, 156) { if bit(mut r, data, 128) { BY_SLOPE } else { BY_LEFT } } else if bit(mut r, data, 163) { BY_TOP } else { BY_DC }
+            for x in 0..4u64 { now.above[mx * 4 + x] = mode.to_u8(); left[x] = mode.to_u8() }
+        } else {
+            let alone = r
+            for b in 0..16u64 {
+                let v = read_small(mut alone, data, now.above[mx * 4 + (b & 3)], left[b >> 2])
+                row.blocks[mx].small[b] = v
+                now.above[mx * 4 + (b & 3)] = v
+                left[b >> 2] = v
+            }
+            r = alone
+        }
+        let colour = if !bit(mut r, data, 142) { BY_DC } else if !bit(mut r, data, 114) { BY_TOP } else if bit(mut r, data, 183) { BY_SLOPE } else { BY_LEFT }
+        if r.missing > 9 { fail Broken { at: r.at } }
+        row.blocks[mx].part = part.to_u8()
+        row.blocks[mx].empty = empty
+        row.blocks[mx].whole = whole
+        row.blocks[mx].mode = mode.to_u8()
+        row.blocks[mx].colour = colour.to_u8()
+    }
+    now.from = r
+}
+
+/// Read the levels of row `my`, whose predictors are known.
+@overflow(wrap)
+priv fn read_amounts(data: [u8], dense: bool, look: Look, probs: [u8; 4096], links: [u64; 4096], my: u64, mut now: Amounts, mut row: Row) fails { Broken } {
+    let own = my & (now.from.len() - 1)
+    let beside: u32 = 0
+    let used: u64 = 0
+    for mx in 0..look.across {
+        let whole = row.blocks[mx].whole
+        let has: u32 = 0
+        let further: u32 = 0
+        if row.blocks[mx].empty {
+            // Blocks without means don't say anything about them.
+            let keep = if whole { 0u32 } else { 256 }
+            now.above[mx] = now.above[mx] & keep
+            beside = beside & keep
+        } else {
+            let steps = look.steps[row.blocks[mx].part.to_u64()]
+            let (a, b) = if dense { read_many(mut now.from[own], data, probs, links, whole, steps, mut now.above[mx], mut beside, mut row.levels[used]) }
+                else { read_few(mut now.from[own], data, probs, links, whole, steps, mut now.above[mx], mut beside, mut row.levels[used]) }
+            has = a
+            further = b
+            if has != 0 { used += 1 }
+            if now.from[own].missing > 9 { fail Broken { at: now.from[own].at } }
+        }
+        row.blocks[mx].has = has
+        row.blocks[mx].further = further
+    }
+}
+
+/// The pixels while they are worked on. Only the last few rows of macroblocks are kept in `px`, first the
+/// luma of all of them, then from `chroma` on U and V side by side, V `apart` bytes after U. There is room
+/// for a row more above, and for pixels to the left and right. `slot` is where the current row is.
+priv struct Canvas { w: u64, h: u64, down: u64, stride: u64, apart: u64, chroma: u64, slot: u64, done: u64, px: Vec<u8>, smooth: Vec<u8>, before: Vec<u8>, spare: Vec<u8>, by: [Strength; 64], ways: Ways }
+
+@overflow(wrap)
+priv fn canvas_of(w: u64, h: u64, look: Look) -> Canvas {
+    let stride = look.across * 16 + 128
+    Canvas {
+        w, h, down: (h + 15) >> 4, stride, apart: look.across * 8 + 32, chroma: (ROWS_KEPT + 1) * 16 * stride + 32, slot: 1, done: 0,
+        px: Vec.filled((ROWS_KEPT + 1) * 24 * stride, 127u8),
+        // For each macroblock the strength of its filter, plus 64 if its inside is filtered too.
+        smooth: Vec.filled(look.across, 0u8), before: Vec.filled(look.across, 0u8),
+        spare: Vec.filled(256, 0u8), by: strengths(look.sharp), ways: ways_of() }
+}
+
+/// Predict row `my` and add what its levels say, which are 0 afterwards.
+@overflow(wrap)
+priv fn paint_row(mut c: Canvas, look: Look, my: u64, mut row: Row) {
+    let stride = c.stride
+    let apart = c.apart
+    let luma = c.slot * 16 * stride + 32
+    let small_at = c.chroma + c.slot * 8 * stride
+    let ways = c.ways
+    let px = c.px.view_of_mut()
+    for y in 0..16u64 { px[luma + y * stride - 1] = 129u8 }
+    for y in 0..8u64 { px[small_at + y * stride - 1] = 129u8; px[small_at + apart + y * stride - 1] = 129u8 }
+    let used: u64 = 0
+    for mx in 0..look.across {
+        let b = row.blocks[mx]
+        let s = look.steps[b.part.to_u64()]
+        let ac = s[1].to_i16()
+        let at = luma + mx * 16
+        if b.whole { paint_whole(b.mode.to_u32(), mut px, at, stride, my > 0, mx > 0, mut row.levels[used], 1i16, ac, b.has, b.further) }
+        else {
+            let right = if my == 0 { 0x7f7f7f7fu32 } else if mx + 1 < look.across { std.bytes.load_u32_le(px, at - stride + 16) } else { px[at - stride + 15].to_u32() * 0x01010101 }
+            paint_small(b.small, ways, mut px, at, stride, right, mut row.levels[used], s[0].to_i16(), ac, b.has, b.further)
+        }
+        paint_colour(b.colour.to_u32(), mut px, small_at + mx * 8, apart, stride, my > 0, mx > 0, mut row.levels[used], s[4].to_i16(), s[5].to_i16(), b.has, b.further)
+        if b.has != 0 && used + 1 < look.across { used += 1 }
+        c.smooth[mx] = look.smooth[b.part.to_u64()][if b.whole { 0u64 } else { 1u64 }] | (if b.has != 0 || !b.whole { 64u8 } else { 0u8 })
+    }
+}
+
+/// Smooth what can be after painting row `my`, and put it out.
+@overflow(wrap)
+priv fn finish_rows(mut c: Canvas, look: Look, my: u64, mut out: Vec<u8>) {
+    let stride = c.stride
+    let apart = c.apart
+    let luma = c.slot * 16 * stride + 32
+    let small_at = c.chroma + c.slot * 8 * stride
+    // Predictions use unfiltered pixels, so the filter stays a row behind.
+    let end = my + 1 == c.down
+    if look.filtered {
+        if my > 0 { smooth_row(mut c.px.view_of_mut(), luma - 16 * stride, small_at - 8 * stride, apart, stride, c.before.view_of(), c.by, look.simple, my > 1) }
+        if end { smooth_row(mut c.px.view_of_mut(), luma, small_at, apart, stride, c.smooth.view_of(), c.by, look.simple, my > 0) }
+        else { std.mem.swap(mut c.smooth, mut c.before) }
+    }
+    // The filter may still change the last three rows. Rows of pixels go in pairs that lie between two
+    // rows of chroma, after the first one, which has only one.
+    let ready = if end { c.h } else if my == 0 { 0 } else { my * 16 - 7 }
+    let last = (c.w + 1) / 2 - 1
+    while c.done < ready {
+        let done = c.done
+        let first = luma + (done - my * 16) * stride
+        let one = small_at + ((if done == 0 { 0u64 } else { done - 1 }) / 2 - my * 8) * stride
+        let pair = done > 0 && done + 1 < c.h
+        let two = if pair { one + stride } else { one }
+        for k in 0..2u64 {
+            let i = two + k * apart
+            c.px[i - 1] = c.px[i]
+            c.px[i + last + 1] = c.px[i + last]
+        }
+        convert_rows(c.px, first, one, two, apart, stride, c.w, pair, mut out.view_of_mut(), done * c.w * 4, mut c.spare.view_of_mut())
+        c.done += if pair { 2 } else { 1 }
+    }
+}
+
+/// Make room for the next row.
+@overflow(wrap)
+priv fn next_slot(mut c: Canvas) {
+    let stride = c.stride
+    c.slot += 1
+    if c.slot > ROWS_KEPT {
+        // Back to the start with the last two rows.
+        c.slot = 2
+        move_up(mut c.px.view_of_mut(), 0, (ROWS_KEPT - 1) * 16 * stride, 32 * stride)
+        move_up(mut c.px.view_of_mut(), c.chroma - 32, c.chroma - 32 + (ROWS_KEPT - 1) * 8 * stride, 16 * stride)
+    }
+}
+
+/// What the header says.
+priv struct Opening { rules: Rules, look: Look, guesses: Guesses, amounts: Amounts }
+
+/// Read the header of the payload of a `VP8 ` chunk, and prepare `probs` and `links`.
+@overflow(wrap)
+priv fn read_head(data: [u8], w: u64, h: u64, mut probs: [u8; 4096], mut links: [u64; 4096]) -> Opening fails { Broken } {
+    if data.len() < 10 { fail Broken { at: data.len() } }
+    let tag = data[0].to_u32() | (data[1].to_u32() << 8) | (data[2].to_u32() << 16)
+    if tag & 1 != 0 || (tag >> 4) & 1 == 0 || data[3] != 0x9du8 || data[4] != 1u8 || data[5] != 0x2au8 { fail Broken { at: 0 } }
+    if (data[6].to_u64() | (data[7].to_u64() << 8)) & 0x3fff != w || (data[8].to_u64() | (data[9].to_u64() << 8)) & 0x3fff != h { fail Broken { at: 6 } }
+    let head = 10 + (tag >> 5).to_u64()
+    if head > data.len() { fail Broken { at: data.len() } }
+    let r = reader_new(10, head, data)
+    number_of(mut r, data, 2)
+    // Segments.
+    let parts = bit(mut r, data, 128)
+    let mapped = false
+    let absolute = true
+    let index = [0i32; 4]
+    let level = [0i32; 4]
+    let tree = [255u64; 3]
+    if parts {
+        mapped = bit(mut r, data, 128)
+        if bit(mut r, data, 128) {
+            absolute = bit(mut r, data, 128)
+            for k in 0..4u64 { index[k] = maybe(mut r, data, 7) }
+            for k in 0..4u64 { level[k] = maybe(mut r, data, 6) }
+        }
+        if mapped { for k in 0..3u64 { if bit(mut r, data, 128) { tree[k] = prob_of(mut r, data) } } }
+    }
+    // The loop filter.
+    let simple = bit(mut r, data, 128)
+    let strength = number_of(mut r, data, 6).to_i32()
+    let sharp = number_of(mut r, data, 3).to_i32()
+    let by_ref = [0i32; 4]
+    let by_mode = [0i32; 4]
+    if bit(mut r, data, 128) && bit(mut r, data, 128) {
+        for k in 0..4u64 { by_ref[k] = maybe(mut r, data, 6) }
+        for k in 0..4u64 { by_mode[k] = maybe(mut r, data, 6) }
+    } 
+    let count: u64 = 1 << number_of(mut r, data, 2).to_u64()
+    let readers: Vec<Reader> = []
+    let from = head + 3 * (count - 1)
+    if from > data.len() { fail Broken { at: head } }
+    for k in 0..count {
+        let end = data.len()
+        if k + 1 < count {
+            let i = head + 3 * k
+            end = from + (data[i].to_u64() | (data[i + 1].to_u64() << 8) | (data[i + 2].to_u64() << 16))
+            if end > data.len() { end = data.len() }
+        }
+        readers.push(reader_new(from, end, data))
+        from = end
+    }
+    // Steps.
+    let base = number_of(mut r, data, 7).to_i32()
+    let by = [0i32; 5]
+    for k in 0..5u64 { by[k] = maybe(mut r, data, 4) }
+    let steps = [[0i32; 6]; 4]
+    let levels = [0i32; 4]
+    for k in 0..4u64 {
+        let q = if !parts { base } else if absolute { index[k] } else { base + index[k] }
+        let means = STEP_AC[pinned(q + by[2], 127)].to_i32() * 101581 >> 16
+        steps[k] = [STEP_DC[pinned(q + by[0], 127)].to_i32(), STEP_AC[pinned(q, 127)].to_i32(), STEP_DC[pinned(q + by[1], 127)].to_i32() * 2,
+            if means < 8 { 8 } else { means }, STEP_DC[pinned(q + by[3], 117)].to_i32(), STEP_AC[pinned(q + by[4], 127)].to_i32()]
+        levels[k] = if !parts { strength } else if absolute { level[k] } else { strength + level[k] }
+    }
+    number_of(mut r, data, 1)
+    let given = TOKEN_PROB
+    for i in 0..PROBS { if bit(mut r, data, UPDATE_PROB[i].to_u64()) { given[i] = prob_of(mut r, data).to_u8() } }
+    spread_probs(given, mut probs)
+    // Worth preparing if there are enough levels.
+    let dense = data.len() > DENSE
+    if dense { links_of(mut probs, mut links) }
+    let skips = bit(mut r, data, 128)
+    let skip_prob = if skips { prob_of(mut r, data) } else { 1u64 }
+
+    let across = (w + 15) >> 4
+    let smooth = [[0u8; 2]; 4]
+    for k in 0..4u64 {
+        let l = levels[k] + by_ref[0]
+        smooth[k] = [pinned(l, 63).to_u8(), pinned(l + by_mode[0], 63).to_u8()]
+    }
+    Opening {
+        look: Look { across, steps, smooth, simple, filtered: strength != 0, sharp },
+        rules: Rules { mapped, tree, skips, skip_prob, dense },
+        guesses: Guesses { from: r, above: Vec.filled(across * 4, 0u8) }, amounts: Amounts { from: move readers, above: Vec.filled(across, 0u32) } }
+}
+
+/// Decode the payload of a `VP8 ` chunk of `w` x `h` pixels to RGBA.
+@overflow(wrap)
+priv fn read_lossy(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
+    let probs = [0u8; 4096]
+    let links = [0u64; 4096]
+    let head = read_head(data, w, h, mut probs, mut links)?
+    let look = head.look
+    let row = row_of(look.across)
+    let c = canvas_of(w, h, look)
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    for my in 0..c.down {
+        read_guesses(data, head.rules, mut head.guesses, mut row)?
+        read_amounts(data, head.rules.dense, look, probs, links, my, mut head.amounts, mut row)?
+        paint_row(mut c, look, my, mut row)
+        finish_rows(mut c, look, my, mut out)
+        next_slot(mut c)
+    }
+    out
+}

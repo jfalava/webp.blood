@@ -1,0 +1,8 @@
+/// A WebP encoder and decoder, lossy and lossless, for pictures and animations: RGBA pixels to a file and back.
+/// No I/O, no host calls.
+Package {
+    name: "webp"
+    version: "0.1.0"
+    src: "."
+    caps: [.Scheduler]
+}
