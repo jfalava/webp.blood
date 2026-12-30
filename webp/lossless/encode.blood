@@ -44,7 +44,7 @@ priv struct Effort {
 /// 0 is quick, 1 is the everyday setting and 2 makes the smallest files.
 priv fn effort_of(level: u32) -> Effort {
     if level == 0 { return Effort { first: 1, depth: 2, good: 32, hard: false, again: 0, brisk: false, calm: 2, rows: 8, groups: 16, tile: 5, rounds: 2, quick: 2, photo_tile: 6, photo_again: 0, small: 300000, square: 5 } }
-    if level == 1 { return Effort { first: 3, depth: 8, good: 32, hard: false, again: 2, brisk: true, calm: 4, rows: 1, groups: 32, tile: 4, rounds: 4, quick: 2, photo_tile: 4, photo_again: 0, small: 1048576, square: 4 } }
+    if level == 1 { return Effort { first: 3, depth: 32, good: 200, hard: false, again: 2, brisk: true, calm: 4, rows: 1, groups: 32, tile: 4, rounds: 4, quick: 2, photo_tile: 4, photo_again: 0, small: 1048576, square: 4 } }
     Effort { first: 3, depth: 100, good: 200, hard: false, again: 3, brisk: false, calm: 4, rows: 1, groups: 32, tile: 5, rounds: 4, quick: 2, photo_tile: 4, photo_again: 2, small: 524288, square: 4 }
 }
 
@@ -1020,10 +1020,10 @@ priv fn sample_prices(tb: u64, logs: [u32], px: [u8], w: u64, h: u64, bands: u64
     prices(logs, counts, mut price)
 }
 
-/// Whether a colour cache makes a picture smaller, judged by a few bands of it. Pixels like the one
-/// to the left or above become copies either way, so they don't count.
+/// Whether a colour cache makes a picture smaller once its colours are mixed, if there are `mixes`, judged by a few
+/// bands of it. Pixels like the one to the left or above become copies either way, so they don't count.
 @overflow(wrap)
-priv fn suits_cache(logs: [u32], px: [u8], w: u64, h: u64) -> bool {
+priv fn suits_cache(tb: u64, logs: [u32], px: [u8], w: u64, h: u64, mixes: [u8]) -> bool {
     if w * h <= 16384 { return true }
     let with = [0u32; 2112]
     let without = [0u32; 2112]
@@ -1033,12 +1033,19 @@ priv fn suits_cache(logs: [u32], px: [u8], w: u64, h: u64) -> bool {
     for b in 0..bands {
         let y = (h - rows) * (b * 2 + 1) / (bands * 2)
         // The first row fills the cache.
-        for i in y * w + 1..(y + rows) * w {
+        let copy: Vec<u8> = []
+        if mixes.len() > 0 {
+            copy.push_bytes(px[y * w * 4..(y + rows) * w * 4])
+            let to = copy.view_of_mut()
+            mix_colours(tb, mut to, w, y, mixes)
+        }
+        let px = if mixes.len() > 0 { copy.view_of() } else { px[y * w * 4..(y + rows) * w * 4] }
+        for i in 1..rows * w {
             let p = pixel(px, i)
             let key = cache_key(p)
             let hit = cache[key] == p
             cache[key] = p
-            if i < (y + 1) * w || p == pixel(px, i - 1) || p == pixel(px, i - w) { continue }
+            if i < w || p == pixel(px, i - 1) || p == pixel(px, i - w) { continue }
             count_token(p.to_u64(), mut without)
             count_token(if hit { CACHED | (key << 32) } else { p.to_u64() }, mut with)
         }
@@ -1615,8 +1622,10 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
     let late = green == AFTER
     if green == BEFORE { subtract_green(mut held, n) }
 
+    // Whether predictors and mixes are chosen by what residuals cost in the end.
+    let settled = way.last && given.again > 0
     // Pictures gain from a colour cache of just the right size.
-    let fitted = way.last && !way.indexed && given.again > 0
+    let fitted = settled && !way.indexed
     let b = bits_new(n / 8 + 4096)
     for v in start { bits_put(mut b, v.to_u64(), 8) }
     if colours.len() > 0 { write_palette(mut b, colours) }
@@ -1627,7 +1636,7 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
     let price = [0u32; 2112]
     // Places in a palette are cheap enough without a cache.
     let room = [0u32; 1024]
-    let slots: u64 = if way.indexed || !suits_cache(logs, held, w, h) { 0 } else { 1024 }
+    let slots: u64 = if way.indexed || !suits_cache(tb, logs, held, w, h, []) { 0 } else { 1024 }
     guess_prices(logs, held, w, h, mut price)
     let raw: Vec<u64> = []
     let photos: u64 = 0
@@ -1650,7 +1659,10 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
     let predicted = if w == 1 || h == 1 { if way.predict > 0 { tiles } else { 0 } }
         else if way.mode > 0 { for t in 0..tiles { modes[t] = way.mode.to_u8() }; tiles }
         else {
-            Hands.modes_of(tb, held, w, h, raw.view_of(), effort.rows, late, mut modes.view_of_mut())
+            let likely: Vec<u8> = Vec.filled(tiles * TOLD, 0u8)
+            Hands.likely_of(tb, held, w, h, raw.view_of(), effort.rows, late, mut likely.view_of_mut())
+            if settled { Hands.modes_of(tb, logs, held, w, h, likely.view_of(), late, mut modes.view_of_mut()) }
+            else { for t in 0..tiles { modes[t] = likely[t * TOLD] } }
             let picked: u64 = 0
             for m in modes { if m != 0u8 { picked += 1 } }
             picked
@@ -1667,14 +1679,22 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
         if fitted { bits = fit_cache(logs, held, mut tokens[0..made]) }
     } else {
         Hands.rest_of(tb, mut held, w, h, modes.view_of(), late)
-        let mixes: Vec<u8> = Vec.filled(tiles * 4 + PAD, 0u8)
+        let mixes: Vec<u8> = []
         let mixed: u64 = 0
         if colours.len() == 0 {
-            let to = mixes.view_of_mut()
-            Hands.mixes_of(tb, mut held, w, h, modes.view_of(), mut to[0..tiles * 4])
+            let fits: Vec<u8> = Vec.filled(tiles * 4 + PAD, 0u8)
+            let to = fits.view_of_mut()
+            Hands.fits_of(tb, held, w, h, modes.view_of(), mut to[0..tiles * 4])
+            mixes = paying(to)
+            if settled {
+                let better = Hands.mixes_of(tb, logs, held, w, h, modes.view_of(), to, Hands.mixes_of(tb, logs, held, w, h, modes.view_of(), to, mixes.view_of()).view_of())
+                // Many different mixes spoil what a colour cache can find, which may be worth more.
+                if suits_cache(tb, logs, held, w, h, better.view_of()) || !suits_cache(tb, logs, held, w, h, mixes.view_of()) { mixes = move better }
+            }
+            Hands.mixed_of(tb, mut held, w, h, mixes.view_of())
             for t in 0..tiles { if (pixel(mixes.view_of(), t) & 0xffffff) != 0 { mixed += 1 } }
         }
-        if !way.indexed { slots = if suits_cache(logs, held, w, h) { 1024 } else { 0 } }
+        if !way.indexed { slots = if suits_cache(tb, logs, held, w, h, []) { 1024 } else { 0 } }
         if copied {
             if way.small { guess_prices(logs, held, w, h, mut price) }
             if way.last && given.again > 0 { made = split(logs, held, w, h, price, effort, way.indexed, mut room[0..slots], mut tokens) }

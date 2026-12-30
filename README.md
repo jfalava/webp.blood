@@ -103,21 +103,20 @@ screenshots and textures, and none of them was used to tune the encoder.
 
 | `effort` | by SSIMULACRA2 | by Butteraugli | CPU time |
 | --- | ---: | ---: | ---: |
-| 0 | 8.1% | 11.2% | 4.8 times less |
-| 1, the default | 12.6% | 17.3% | 3.1 times less |
-| 2 | 13.3% | 18.6% | 2.3 times less |
+| 0 | 9.4% | 13.0% | 4.4 times less |
+| 1, the default | 15.7% | 20.8% | 2.8 times less |
+| 2 | 17.1% | 22.2% | 1.4 times less |
 
-- Kodak's photos gain least of the photos, 7% at quality 90 by SSIMULACRA2. Screenshots gain most, 24%.
-- Close-ups of textures at quality 95 are the exception. They come out 2% larger.
-- Quality 100 scores higher than libwebp's on average, 89.5 against 87.1 by SSIMULACRA2, in files 8% larger. On 3 of the 40
-  pictures it doesn't reach libwebp's score by SSIMULACRA2, and on 8 by Butteraugli.
-- The same quality number gives about the same SSIMULACRA2 score, in files 9 to 15% smaller from 50 to 98. Single
+- Kodak's photos gain least of the photos, 9% at quality 90 by SSIMULACRA2. Screenshots gain most, 25%.
+- Close-ups of textures at quality 95 are the exception. They come out as large as libwebp's.
+- Quality 100 scores higher than libwebp's on average, 89.6 against 87.1 by SSIMULACRA2, in files 10% larger. On 1 of the 40
+  pictures it doesn't reach libwebp's score by SSIMULACRA2, and on 2 by Butteraugli.
+- The same quality number gives about the same SSIMULACRA2 score, in files 13 to 20% smaller from 50 to 98. Single
   pictures can score up to 6 points lower.
-- Up to quality 70, colors next to the edge of transparency can be worse than libwebp's. Of 858 files, 20 were over 3 dB
-  behind there, all from one colorful texture. bwebp had 399.
+- Next to the edge of transparency, colors were never over 3 dB behind libwebp's in 858 files. bwebp's were in 399.
 
-**Lossless.** Files are 1.2% smaller on average in 2.3 times less CPU time. 6 of the 40 were larger, by up to 7%. With
-`effort` 2 files are 1.9% smaller, 3 of the 40 were larger, and it takes 1.9 times as long as libwebp.
+**Lossless.** Files are 2.5% smaller on average in 2.0 times less CPU time. 3 of the 40 were larger, by up to 2.5%. With
+`effort` 2 files are 3.0% smaller, 1 of the 40 was larger, by 0.7%, and it takes 2.2 times as long as libwebp.
 
 [The npm package's README](wasm/README.md#instead-of-jsquashwebp) compares the WebAssembly module with `@jsquash/webp`.
 

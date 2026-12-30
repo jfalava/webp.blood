@@ -355,14 +355,13 @@ priv fn quotient(a: i64, b: i64) -> i64 {
 const MIX_GAIN: u32 = 6
 
 /// How to decorrelate the colours of every predicted tile of `px`, which holds residuals. The factors
-/// come from a least-squares fit and are kept only where they save bits. `mixes` receives the rows of
-/// the transform's own picture from `top` on.
+/// come from a least-squares fit. `fits` receives them for the rows of tiles from `top` on, with a last byte
+/// that is 255 where they save enough bits and else 0.
 @overflow(wrap)
-priv fn choose_mixes(tb: u64, px: [u8], w: u64, h: u64, modes: [u8], top: u64, mut mixes: [u8]) {
+priv fn choose_mixes(tb: u64, px: [u8], w: u64, h: u64, modes: [u8], top: u64, mut fits: [u8]) {
     let side: u64 = 1 << tb
     let tw = (w + side - 1) >> tb
-    for t in 0..mixes.len() / 4 { mixes[t * 4 + 3] = 255u8 }
-    for ty in top..top + mixes.len() / 4 / tw {
+    for ty in top..top + fits.len() / 4 / tw {
         let y0 = ty * side
         let y1 = if y0 + side < h { y0 + side } else { h }
         for tx in 0..tw {
@@ -407,13 +406,18 @@ priv fn choose_mixes(tb: u64, px: [u8], w: u64, h: u64, modes: [u8], top: u64, m
                 }
                 y += 4
             }
-            if after.reduce_add() + (before.reduce_add() >> MIX_GAIN) + 8 >= before.reduce_add() { continue }
-            let t = t - top * tw
-            mixes[t * 4] = (m.red & 255).to_u8()
-            mixes[t * 4 + 1] = (m.blue & 255).to_u8()
-            mixes[t * 4 + 2] = (m.blue_red & 255).to_u8()
+            let pays = after.reduce_add() + (before.reduce_add() >> MIX_GAIN) + 8 < before.reduce_add()
+            std.bytes.store_u32_le_slice(mut fits, (t - top * tw) * 4, (m.red & 255).to_u32() | (m.blue & 255).to_u32() << 8 | (m.blue_red & 255).to_u32() << 16 | (if pays { 0xff000000u32 } else { 0 }))
         }
     }
+}
+
+/// The fits that pay, as the transform's own picture.
+priv fn paying(fits: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(fits.len(), 0u8)
+    let to = out.view_of_mut()
+    for t in 0..fits.len() / 4 { std.bytes.store_u32_le_slice(mut to, t * 4, 0xff000000 | (if fits[t * 4 + 3] == 0u8 { 0u32 } else { pixel(fits, t) })) }
+    move out
 }
 
 /// Mix the colours of `px`, the rows from `top` on, a multiple of a tile's side.
@@ -428,7 +432,7 @@ priv fn mix_colours(tb: u64, mut px: [u8], w: u64, top: u64, mixes: [u8]) {
             if (v & 0xffffff) == 0 { continue }
             let x0 = tx * side
             let x1 = if x0 + side < w { x0 + side } else { w }
-            let (by_green, by_red) = factors(Mix { red: signed8(v), blue: signed8(v >> 8), blue_red: signed8(v >> 16) })
+            let (by_green, by_red) = factors(mix_of(v))
             let at = (row * w + x0) * 4
             let end = (row * w + x1) * 4
             while at < end {
@@ -444,16 +448,29 @@ priv fn mix_colours(tb: u64, mut px: [u8], w: u64, top: u64, mixes: [u8]) {
 @overflow(wrap)
 priv fn signed8(v: u32) -> i64 { let k = (v & 255).to_i64(); if k > 127 { k - 256 } else { k } }
 
+/// A mix out of the transform's own picture.
+@inline(always)
+priv fn mix_of(v: u32) -> Mix { Mix { red: signed8(v), blue: signed8(v >> 8), blue_red: signed8(v >> 16) } }
+
+/// How many predictors a tile gets to choose from in the end.
+const LIKELY: u64 = 4
+
+/// Predictors that seem to cost more than the best by this share of it aren't likely.
+const FAR: u32 = 8
+
+/// What is told about a tile: those predictors and the class of what the first of them leaves.
+const TOLD: u64 = 5
+
 /// Pick a predictor per tile. `raw[t]` is what tile `t` costs in 1/256 bits without one; a tile
 /// that already compresses well keeps mode 0, which leaves its pixels matchable.
-/// `modes` are those of the rows of tiles from `top` on.
+/// `likely` gets `TOLD` bytes for each tile in the rows from `top` on, with the best predictor first, or zeros.
 @overflow(wrap)
-priv fn choose_modes(tb: u64, px: [u8], w: u64, h: u64, raw: [u64], skip: u64, late: bool, top: u64, mut modes: [u8]) {
+priv fn choose_modes(tb: u64, px: [u8], w: u64, h: u64, raw: [u64], skip: u64, late: bool, top: u64, mut likely: [u8]) {
     let stride = w * 4
     let side: u64 = 1 << tb
     let tw = (w + side - 1) >> tb
-    for ty in top..top + modes.len() / tw {
-        let last: u32 = 12
+    for ty in top..top + likely.len() / TOLD / tw {
+        let last: u64 = 12
         let y0 = if ty == 0 { 1u64 } else { ty * side }
         let y1 = if (ty + 1) * side < h { (ty + 1) * side } else { h }
         for tx in 0..tw {
@@ -467,19 +484,23 @@ priv fn choose_modes(tb: u64, px: [u8], w: u64, h: u64, raw: [u64], skip: u64, l
             let step: u64 = if rows >= 16 { skip } else { 1 }
             let from = (y0 * w + x0) * 4
             let to = (y0 * w + x1) * 4
-            let best = tile_cost(last, late, px, stride, from, to, rows, step)
+            let costs = [0xffffffffu32; 14]
+            for m in 1..14u64 { costs[m] = tile_cost(m.to_u32(), late, px, stride, from, to, rows, step) }
+            // Of those that are as good, the one of the tile before comes first.
             let mode = last
-            for m in 1..14u32 {
-                if m == last { continue }
-                let c = tile_cost(m, late, px, stride, from, to, rows, step)
-                if c < best { best = c; mode = m }
-            }
+            for m in 1..14u64 { if costs[m] < costs[mode] { mode = m } }
+            let best = costs[mode]
             last = mode
             let sampled = (rows + step - 1) / step * (x1 - x0)
             // A channel costs about its bit length, plus a little to say which length it is.
             let bits = (best.to_u64() * 256 + sampled * 256 * 3) * area / sampled
-            if bits < raw[t] {
-                modes[t - top * tw] = mode.to_u8()
+            if bits >= raw[t] { continue }
+            likely[(t - top * tw) * TOLD + LIKELY] = class_of(best, sampled)
+            for k in 0..LIKELY {
+                if costs[mode] > best + best / FAR { break }
+                likely[(t - top * tw) * TOLD + k] = mode.to_u8()
+                costs[mode] = 0xffffffff
+                for m in 1..14u64 { if costs[m] < costs[mode] { mode = m } }
             }
         }
     }
@@ -554,5 +575,208 @@ priv fn residuals(tb: u64, mut px: [u8], w: u64, h: u64, modes: [u8], late: bool
         }
         let row = y * stride
         for i in 0..stride { px[row + i] = line[i] }
+    }
+}
+
+// What a residual costs depends on what the other tiles that share its Huffman codes leave, not on its size alone. So
+// once every tile has a predictor and a mix of colours, the tiles are put into classes by how many bits theirs seem to
+// take, and each chooses again by what residuals cost in its class.
+
+/// Classes of tiles, and the numbers that each has for the values of blue, green and red.
+const CLASSES: u64 = 12
+const PER_CLASS: u64 = 768
+
+/// The class of each tile, or 255 for one without a choice, and how often every class has each value.
+priv struct Tally { classes: Vec<u8>, counts: Vec<u32> }
+
+priv fn tally_new() -> Tally { Tally { classes: [], counts: Vec.filled(CLASSES * PER_CLASS, 0u32) } }
+
+/// The class of a tile whose residuals take about `bits` for so many pixels.
+@overflow(wrap)
+priv fn class_of(bits: u32, pixels: u64) -> u8 { std.num.min(bits.to_u64() * 2 / 3 / pixels, CLASSES - 1).to_u8() }
+
+/// What every value costs in every class, in 1/256 bits.
+@overflow(wrap)
+priv fn class_prices(logs: [u32], tallies: [Tally]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(CLASSES * PER_CLASS, 0u32)
+    for t in tallies { for i in 0..out.len() { out[i] += t.counts[i] } }
+    for k in 0..CLASSES * 3 {
+        let sum: u32 = 256
+        for i in 0..256u64 { sum += out[k * 256 + i] }
+        for i in 0..256u64 { out[k * 256 + i] = log2(logs, sum) - log2(logs, out[k * 256 + i] + 1) }
+    }
+    move out
+}
+
+priv fn classes_of(tallies: [Tally]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for t in tallies { out.push_bytes(t.classes.view_of()) }
+    move out
+}
+
+/// The pixels of a tile.
+@derive(Copy)
+priv struct Area { x0: u64, x1: u64, y0: u64, y1: u64 }
+
+@inline(always)
+@overflow(wrap)
+priv fn area_of(tb: u64, t: u64, w: u64, h: u64) -> Area {
+    let side: u64 = 1 << tb
+    let tw = (w + side - 1) >> tb
+    let x0 = (t % tw) << tb
+    let y0 = (t / tw) << tb
+    Area { x0, x1: std.num.min(x0 + side, w), y0, y1: std.num.min(y0 + side, h) }
+}
+
+/// The same without the first row and column of the picture, which have predictors of their own.
+@inline(always)
+priv fn inner_area_of(tb: u64, t: u64, w: u64, h: u64) -> Area {
+    let a = area_of(tb, t, w, h)
+    Area { x0: std.num.max(a.x0, 1), x1: a.x1, y0: std.num.max(a.y0, 1), y1: a.y1 }
+}
+
+/// The residuals of row `y` of a tile, at the start of `line`.
+@inline(always)
+@overflow(wrap)
+priv fn tile_row(mode: u8, late: bool, px: [u8], w: u64, a: Area, y: u64, mut line: [u8]) {
+    let stride = w * 4
+    residual_span(mode.to_u32(), late, px[((y - 1) * w + a.x0 - 1) * 4..px.len()], stride, stride + 4, 0, (a.x1 - a.x0) * 4, mut line)
+}
+
+/// Sort the tiles from `from` to `to` by what their most likely predictor leaves.
+@overflow(wrap)
+priv fn tally_modes(tb: u64, px: [u8], w: u64, h: u64, likely: [u8], late: bool, from: u64, to: u64) -> Tally {
+    let out = tally_new()
+    let room: Vec<u8> = Vec.filled((4 << tb) + PAD, 0u8)
+    let line = room.view_of_mut()
+    for t in from..to {
+        let mode = likely[t * TOLD]
+        if mode == 0u8 { out.classes.push(255u8); continue }
+        let a = inner_area_of(tb, t, w, h)
+        let class = likely[t * TOLD + LIKELY]
+        out.classes.push(class)
+        let own = class.to_u64() * PER_CLASS
+        for y in a.y0..a.y1 {
+            tile_row(mode, late, px, w, a, y, mut line)
+            for x in 0..a.x1 - a.x0 { for c in 0..3u64 { out.counts[own + c * 256 + line[x * 4 + c].to_u64()] += 1 } }
+        }
+    }
+    move out
+}
+
+/// Rows of tiles that settle one after the other, so that each tile sees what those beside and above chose. The next
+/// ones may settle at the same time. This doesn't depend on how many threads there are, as the files would too.
+const IN_TURN: u64 = 16
+
+/// What it costs to send a predictor that differs from the one beside, and again from the one above, in 1/256 bits.
+const NEW_MODE: u32 = 600
+
+/// Give the tiles from `from` on the cheapest of their likely predictors.
+@overflow(wrap)
+priv fn settle_modes(tb: u64, px: [u8], w: u64, h: u64, likely: [u8], late: bool, classes: [u8], price: [u32], from: u64, mut modes: [u8]) {
+    let tw = (w + (1 << tb) - 1) >> tb
+    let room: Vec<u8> = Vec.filled((4 << tb) + PAD, 0u8)
+    let line = room.view_of_mut()
+    for i in 0..modes.len() {
+        let t = from + i
+        if classes[t] == 255u8 { continue }
+        let a = inner_area_of(tb, t, w, h)
+        let costs = price[classes[t].to_u64() * PER_CLASS..(classes[t].to_u64() + 1) * PER_CLASS]
+        let beside = if t % tw > 0 { modes[i - 1] } else { 0u8 }
+        let above = if i >= tw { modes[i - tw] } else if t >= tw { likely[(t - tw) * TOLD] } else { 0u8 }
+        let least: u32 = 0xffffffff
+        for k in 0..LIKELY {
+            let mode = likely[t * TOLD + k]
+            if mode == 0u8 { break }
+            let sum = (if mode == beside { 0u32 } else { NEW_MODE }) + (if mode == above { 0u32 } else { NEW_MODE })
+            for y in a.y0..a.y1 {
+                tile_row(mode, late, px, w, a, y, mut line)
+                for x in 0..a.x1 - a.x0 { sum += costs[line[x * 4].to_u64()] + costs[256 + line[x * 4 + 1].to_u64()] + costs[512 + line[x * 4 + 2].to_u64()] }
+                if sum >= least { break }
+            }
+            if sum < least { least = sum; modes[i] = mode }
+        }
+    }
+}
+
+/// Whether the colours of a tile can be mixed. Only whole vectors are.
+@inline(always)
+@overflow(wrap)
+priv fn mixable(a: Area, mode: u8) -> bool { mode != 0u8 && (a.x1 - a.x0) & 7 == 0 }
+
+/// Sort the tiles from `from` to `to` by what red and blue take with their mix.
+@overflow(wrap)
+priv fn tally_mixes(tb: u64, px: [u8], w: u64, h: u64, modes: [u8], mixes: [u8], from: u64, to: u64) -> Tally {
+    let out = tally_new()
+    let eight = [0u8; 32]
+    for t in from..to {
+        let a = area_of(tb, t, w, h)
+        if !mixable(a, modes[t]) { out.classes.push(255u8); continue }
+        let (by_green, by_red) = factors(mix_of(pixel(mixes, t)))
+        let sum = std.simd.u32x4.splat(0u32)
+        for y in a.y0..a.y1 {
+            let at = (y * w + a.x0) * 4
+            while at < (y * w + a.x1) * 4 { sum = lengths8(sum, mixed8(std.simd.u8x32.load(px, at), by_green, by_red)); at += 32 }
+        }
+        let class = class_of(sum.reduce_add(), (a.x1 - a.x0) * (a.y1 - a.y0))
+        out.classes.push(class)
+        let own = class.to_u64() * PER_CLASS
+        for y in a.y0..a.y1 {
+            let at = (y * w + a.x0) * 4
+            while at < (y * w + a.x1) * 4 {
+                std.simd.u8x32.store(mixed8(std.simd.u8x32.load(px, at), by_green, by_red), mut eight, 0)
+                for i in 0..8u64 { out.counts[own + eight[i * 4].to_u64()] += 1; out.counts[own + 512 + eight[i * 4 + 2].to_u64()] += 1 }
+                at += 32
+            }
+        }
+    }
+    move out
+}
+
+/// What a mix costs to send, in 1/256 bits, and what one costs that is the same as beside or above.
+const NEW_MIX: u32 = 4000
+const SAME_MIX: u32 = 600
+
+/// Mixes are also tried with each factor this much larger and smaller.
+const NUDGE: u32 = 3
+
+/// Give the tiles from `from` on their cheapest mix: none, that beside or above, their fit or one close to it.
+@overflow(wrap)
+priv fn settle_mixes(tb: u64, px: [u8], w: u64, h: u64, modes: [u8], fits: [u8], before: [u8], classes: [u8], price: [u32], from: u64, mut mixes: [u8]) {
+    let tw = (w + (1 << tb) - 1) >> tb
+    let eight = [0u8; 32]
+    for i in 0..mixes.len() / 4 {
+        let t = from + i
+        let found: u32 = 0
+        if classes[t] != 255u8 {
+            let a = area_of(tb, t, w, h)
+            let beside = if a.x0 > 0 { pixel(mixes, i - 1) & 0xffffff } else { 0u32 }
+            let above = if i >= tw { pixel(mixes, i - tw) & 0xffffff } else if t >= tw { pixel(before, t - tw) & 0xffffff } else { 0u32 }
+            // The most likely one goes first, so that the others can give up early.
+            let tries = [pixel(before, t) & 0xffffff, beside, above, pixel(fits, t) & 0xffffff, 0u32]
+            let costs = price[classes[t].to_u64() * PER_CLASS..(classes[t].to_u64() + 1) * PER_CLASS]
+            let least: u32 = 0xffffffff
+            for k in 0..11u64 {
+                if k > 4 && found == 0 { break }
+                let v = if k < 5 { tries[k] } else {
+                    let at = ((k - 5) % 3 * 8).to_u32()
+                    (found & ~(255u32 << at)) | ((((found >> at) + (if k < 8 { NUDGE } else { 0u32 - NUDGE })) & 255) << at)
+                }
+                if k < 5 && (k > 0 && v == tries[0] || k > 1 && v == beside || k > 2 && v == above) { continue }
+                let (by_green, by_red) = factors(mix_of(v))
+                let sum: u32 = if v == beside || v == above { SAME_MIX } else { NEW_MIX }
+                for y in a.y0..a.y1 {
+                    let at = (y * w + a.x0) * 4
+                    while at < (y * w + a.x1) * 4 {
+                        std.simd.u8x32.store(mixed8(std.simd.u8x32.load(px, at), by_green, by_red), mut eight, 0)
+                        for j in 0..8u64 { sum += costs[eight[j * 4].to_u64()] + costs[512 + eight[j * 4 + 2].to_u64()] }
+                        at += 32
+                    }
+                    if sum >= least { break }
+                }
+                if sum < least { least = sum; found = v }
+            }
+        }
+        std.bytes.store_u32_le_slice(mut mixes, i * 4, found | 0xff000000)
     }
 }

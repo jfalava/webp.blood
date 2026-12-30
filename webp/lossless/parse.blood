@@ -558,7 +558,9 @@ priv fn split_as(wide: u64, logs: [u32], px: [u8], w: u64, h: u64, price: [u32],
         else { made += cheapest_block(px, w, from, to, wide, above[0..size], left[0..size], far[at..end], code[at..end], singles[if wide > 0 { at } else { 0 }..if wide > 0 { end } else { 0 }], blank, guess, lengths.view_of(), plan, mut cost, mut choice, mut tokens[made..n + 8]) }
         from = to
     }
-    for _ in 0..again {
+    for k in 0..again {
+        // More splits only find better copies, so one is enough for pictures with few.
+        if k > 0 && made * 8 > n * 7 { break }
         let quick = effort
         quick.rounds = effort.quick
         let plan = plan_groups(logs, tokens[0..made], w, h, quick)
