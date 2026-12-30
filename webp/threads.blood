@@ -71,7 +71,7 @@ priv fn rows_on(f: Frame, bands: [Band], hidden: [u8], n: u64) -> Vec<Sent> need
     let made: Vec<std.sync.Atomic<u64>> = []
     let sent: Vec<std.sync.Mutex<Sent>> = []
     let below: Vec<std.sync.Mutex<Below>> = []
-    for _ in 0..f.down { made.push(std.sync.Atomic.new(0u64)); sent.push(std.sync.Mutex.new(Sent { tokens: [], names: [], seen: [], skipped: 0 })) }
+    for _ in 0..f.down { made.push(std.sync.Atomic.new(0u64)); sent.push(std.sync.Mutex.new(Sent { levels: [], count: 0, names: [], seen: [], skipped: 0 })) }
     for _ in 0..EDGES { below.push(std.sync.Mutex.new(below_new(f.across))) }
     let work = Work { next: std.sync.Atomic.new(0u64), made: move made, below: move below, sent: move sent }
     std.tasks.parallel_for(n, |_i: u64| -> () { rows_shared(work, f, bands, hidden) })

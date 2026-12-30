@@ -10,8 +10,8 @@ priv struct Stand {
     value: u64
 }
 
-/// A coder with its output in words of 32 bits, each with a carry into the one before still on top.
-priv struct Lane { stand: Stand, words: Vec<u64> }
+/// A coder with its output in words of 32 bits.
+priv struct Lane { stand: Stand, words: Vec<u32> }
 
 priv fn lane_new(capacity: u64) -> Lane { Lane { stand: Stand { range: 255, bits: 0 - 8, value: 0 }, words: Vec.with_capacity(capacity) } }
 
@@ -35,12 +35,25 @@ priv fn after_token(c: Stand, four: u64, at: u64, probs: [u8; 4096]) -> Stand { 
 /// Put 32 bits away if there are that many. This has to happen after every third bit.
 @inline(always)
 @overflow(wrap)
-priv fn trim(c: Stand, mut words: Vec<u64>) -> Stand {
+priv fn trim(c: Stand, mut words: Vec<u32>) -> Stand {
     if c.bits < 24 { return c }
     let s = (c.bits - 16).to_u64()
     let w = c.value >> s
-    words.push(w)
+    if w >> 32 != 0 { carry(mut words) }
+    words.push((w & 0xffffffff).to_u32())
     Stand { range: c.range, bits: c.bits - 32, value: c.value - (w << s) }
+}
+
+/// Add 1 to the words so far, taken as a single number. That hardly ever happens.
+@inline(never)
+@overflow(wrap)
+priv fn carry(mut words: Vec<u32>) {
+    let i = words.len()
+    loop {
+        i -= 1
+        words[i] += 1
+        if words[i] != 0 { return }
+    }
 }
 
 /// The bytes a lane has coded.
@@ -50,18 +63,12 @@ priv fn lane_finish(move c: Lane) -> Vec<u8> {
     let width = (16 + c.stand.bits).to_u64()
     let v = c.stand.value << (56 - width)
     let size = c.words.len() * 4 + (width + 7) / 8
-    c.words.push(v >> 24)
-    c.words.push((v & 0xffffff) << 8)
+    if v >> 56 != 0 { carry(mut c.words) }
+    c.words.push(((v >> 24) & 0xffffffff).to_u32())
+    c.words.push(((v & 0xffffff) << 8).to_u32())
     let out: Vec<u8> = Vec.filled(c.words.len() * 4, 0u8)
     let to = out.view_of_mut()
-    let i = c.words.len()
-    let carry: u64 = 0
-    while i > 0 {
-        i -= 1
-        let w = c.words[i] + carry
-        carry = w >> 32
-        std.bytes.store_u32_le_slice(mut to, i * 4, std.u32.swap_bytes((w & 0xffffffff).to_u32()))
-    }
+    for i in 0..c.words.len() { std.bytes.store_u32_le_slice(mut to, i * 4, std.u32.swap_bytes(c.words[i])) }
     out.truncate(size)
     move out
 }
@@ -242,26 +249,57 @@ priv fn code_one(mut a: Lane, ta: [u8], n: u64, probs: [u8; 4096]) {
     a.stand = sa
 }
 
-/// A coder for every `ways`th row from `k` on, with room for what they usually come to.
+/// A coder for partition `k`, with room for what its rows usually come to.
 @overflow(wrap)
 priv fn lane_for(p: Coded, k: u64) -> Lane {
     let size: u64 = 0
     let my = k
-    while my < p.rows.len() { size += p.rows[my].tokens.len(); my += p.ways }
-    lane_new(size / 64 + 64)
+    while my < p.rows.len() { size += p.rows[my].count; my += p.ways }
+    lane_new(size / 32 + 64)
 }
 
-/// Code what is left of a partition: row `my` from its token `from` on and every `ways`th after it. Do that together
-/// with the head, which is at `at`, if that has more to come.
+/// The tokens of a partition, which are only spelled out a few at a time: `row` and `at` say where its levels go on, and
+/// the tokens from `from` to `count` are next.
+priv struct Feed { row: u64, at: u64, list: Vec<u8>, from: u64, count: u64 }
+
+/// How many tokens to have ready.
+const READY: u64 = 2048
+
+priv fn feed_new(k: u64) -> Feed { Feed { row: k, at: 0, list: Vec.filled((READY + MOST_TOKENS) * 2, 0u8), from: 0, count: 0 } }
+
+/// Spell out more tokens if fewer than 48 are left. Returns how many there are.
 @overflow(wrap)
-priv fn code_left(mut c: Lane, p: Coded, my: u64, from: u64, mut head: Lane, first: [u8], mut at: u64) {
-    let k = my
-    let start = from * 2
-    while k < p.rows.len() {
-        let tokens = p.rows[k].tokens.view_of()
-        code_rest(mut c, tokens[start..tokens.len()], mut head, first, mut at, p.table)
-        start = 0
-        k += p.ways
+priv fn feed_fill(mut f: Feed, p: Coded) -> u64 {
+    let left = f.count - f.from
+    if left >= 48 || f.row >= p.rows.len() { return left }
+    let list = f.list.view_of_mut()
+    for i in 0..left * 2 { list[i] = list[f.from * 2 + i] }
+    let count = left
+    let row = f.row
+    let at = f.at
+    while count < READY && row < p.rows.len() {
+        let from = p.rows[row].levels.view_of()
+        let end = from.len() - PAD
+        while count < READY && at < end { spell_macroblock(from, mut at, mut list, mut count) }
+        if at >= end { row += p.ways; at = 0 }
+    }
+    f.row = row
+    f.at = at
+    f.from = 0
+    f.count = count
+    count
+}
+
+/// Code what is left of a partition. Do that together with the head, which is at `at`, if that has more to come.
+@overflow(wrap)
+priv fn code_left(mut c: Lane, p: Coded, mut f: Feed, mut head: Lane, first: [u8], mut at: u64) {
+    loop {
+        let n = feed_fill(mut f, p)
+        if n == 0 { return }
+        // All but the last ones in full steps.
+        if f.row < p.rows.len() { n = n / 48 * 48 }
+        code_rest(mut c, f.list[f.from * 2..(f.from + n) * 2], mut head, first, mut at, p.table)
+        f.from += n
     }
 }
 
@@ -275,7 +313,8 @@ priv fn code_share(p: Coded, i: u64, n: u64) -> Vec<Vec<u8>> {
     let k = i
     while k < p.ways {
         let c = lane_for(p, k)
-        code_left(mut c, p, k, 0, mut head, first, mut at)
+        let f = feed_new(k)
+        code_left(mut c, p, mut f, mut head, first, mut at)
         out.push(lane_finish(move c))
         k += n
     }
@@ -299,33 +338,33 @@ priv fn code_all(p: Coded) -> Vec<Vec<u8>> {
     let b = lane_for(p, 1)
     let c = lane_for(p, 2)
     let d = lane_for(p, 3)
+    let fa = feed_new(0)
+    let fb = feed_new(1)
+    let fc = feed_new(2)
+    let fd = feed_new(3)
     let at: u64 = 0
-    // The row each is in and its next token there. They go on together until one is through with its rows.
-    let row = [0u64, 1u64, 2u64, 3u64]
-    let from = [0u64; 4]
+    // They go on together until one is nearly through.
     loop {
-        let n = 0xffffffffffffffffu64
-        for k in 0..4u64 {
-            while row[k] < p.rows.len() && from[k] * 2 == p.rows[row[k]].tokens.len() { row[k] += 4; from[k] = 0 }
-            let left = if row[k] < p.rows.len() { p.rows[row[k]].tokens.len() / 2 - from[k] } else { 0u64 }
-            if left < n { n = left }
-        }
+        let n = std.num.min(std.num.min(feed_fill(mut fa, p), feed_fill(mut fb, p)), std.num.min(feed_fill(mut fc, p), feed_fill(mut fd, p))) / 48 * 48
         if n == 0 { break }
         if at < size && size - at < n { n = size - at }
-        let ta = p.rows[row[0]].tokens[from[0] * 2..(from[0] + n) * 2]
-        let tb = p.rows[row[1]].tokens[from[1] * 2..(from[1] + n) * 2]
-        let tc = p.rows[row[2]].tokens[from[2] * 2..(from[2] + n) * 2]
-        let td = p.rows[row[3]].tokens[from[3] * 2..(from[3] + n) * 2]
+        let ta = fa.list[fa.from * 2..(fa.from + n) * 2]
+        let tb = fb.list[fb.from * 2..(fb.from + n) * 2]
+        let tc = fc.list[fc.from * 2..(fc.from + n) * 2]
+        let td = fd.list[fd.from * 2..(fd.from + n) * 2]
         if at < size {
             code_five(mut a, mut b, mut c, mut d, mut head, ta, tb, tc, td, first[at * 2..(at + n) * 2], n, p.table)
             at += n
         } else { code_four(mut a, mut b, mut c, mut d, ta, tb, tc, td, n, p.table) }
-        for k in 0..4u64 { from[k] += n }
+        fa.from += n
+        fb.from += n
+        fc.from += n
+        fd.from += n
     }
-    code_left(mut a, p, row[0], from[0], mut head, first, mut at)
-    code_left(mut b, p, row[1], from[1], mut head, first, mut at)
-    code_left(mut c, p, row[2], from[2], mut head, first, mut at)
-    code_left(mut d, p, row[3], from[3], mut head, first, mut at)
+    code_left(mut a, p, mut fa, mut head, first, mut at)
+    code_left(mut b, p, mut fb, mut head, first, mut at)
+    code_left(mut c, p, mut fc, mut head, first, mut at)
+    code_left(mut d, p, mut fd, mut head, first, mut at)
     code_one(mut head, first[at * 2..size * 2], size - at, p.table)
     [lane_finish(move a), lane_finish(move b), lane_finish(move c), lane_finish(move d), lane_finish(move head)]
 }
