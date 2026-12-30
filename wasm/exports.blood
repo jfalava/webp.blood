@@ -1,17 +1,138 @@
 namespace webp.wasm
 
-/// Encode the RGBA pixels at the start of `data` as a WebP file and write it over them. A quality of
-/// 101 is lossless. Returns the file's size, or 0 if the sizes don't fit. `data` needs 65536 bytes
-/// more than the pixels.
-@export("webp_file")
-pub fn c_file(mut data: [u8], w: u32, h: u32, quality: u32, effort: u32, exact: u32) -> u32 {
-    let width = w.to_u64()
-    let height = h.to_u64()
-    let how = webp.Options { quality: if quality > webp.LOSSLESS { webp.LOSSLESS } else { quality }, effort, exact: exact != 0 }
-    if width == 0 || height == 0 || width > webp.largest(how) || height > webp.largest(how) { return 0 }
-    let size = width * height * 4
-    if data.len() < size + 65536 { return 0 }
-    let made = webp.still(data[0..size], width, height, how)
-    if made.len() > data.len() { return 0 }
-    std.slice.copy_bytes(mut data, made).to_u32()
+/// Finished files wait here until the caller has room for them.
+priv fn keep_file(move bytes: Vec<u8>, mut slot: [u64]) -> i32 {
+    let size = bytes.len()
+    if size > std.i32.MAX.to_u64() { return -3 }
+    slot[0] = std.hot.box_new<Vec<u8>>(move bytes)
+    size.to_i32()
+}
+
+/// Copies a file and lets go of it, even if `out` is too small.
+@export("webp_take_file")
+pub fn c_take_file(handle: u64, mut out: [u8]) -> i32 {
+    let .Some(bytes) = std.hot.try_box_into_inner<Vec<u8>>(handle) else { return -2 }
+    if bytes.len() > out.len() { return -3 }
+    std.slice.copy_bytes(mut out, bytes).to_i32()
+}
+
+/// Starts a `webp.RowEncoder`. `lossless` and `exact` are 0 or 1. Returns 0, or -2 if the size or an option isn't allowed.
+@export("webp_open_encoder")
+pub fn c_open_encoder(width: u32, height: u32, quality: f32, lossless: u32, effort: u32, exact: u32, icc: [u8], mut slot: [u64]) -> i32 {
+    let e = try { webp.RowEncoder.new(width, height, webp.Options { quality, lossless: lossless != 0, effort, exact: exact != 0 }, icc)? } catch {
+        webp.Error.BadSize | webp.Error.BadOptions => return -2,
+    }
+    slot[0] = std.hot.box_new<webp.RowEncoder>(move e)
+    0
+}
+
+/// Takes the next rows, whose number is a multiple of 16 except for the last ones. Returns 0, or -2 and drops the encoder.
+@export("webp_encoder_rows")
+pub fn c_encoder_rows(handle: u64, rows: [u8], mut slot: [u64]) -> i32 {
+    let .Some(e) = std.hot.try_box_into_inner<webp.RowEncoder>(handle) else { return -2 }
+    try { e.add(rows)? } catch { webp.Error.BadSize | webp.Error.BadOptions => return -2 }
+    slot[0] = std.hot.box_new<webp.RowEncoder>(move e)
+    0
+}
+
+/// Returns the size of the file, and in `slot` a handle for `webp_take_file`.
+@export("webp_finish_encoder")
+pub fn c_finish_encoder(handle: u64, mut slot: [u64]) -> i32 {
+    let .Some(e) = std.hot.try_box_into_inner<webp.RowEncoder>(handle) else { return -2 }
+    let bytes = try { webp.RowEncoder.finish(move e)? } catch { webp.Error.BadSize | webp.Error.BadOptions => return -2 }
+    keep_file(move bytes, mut slot)
+}
+
+/// Starts a `webp.Animation`, with options as for `webp_open_encoder`.
+@export("webp_open_animation")
+pub fn c_open_animation(width: u32, height: u32, quality: f32, lossless: u32, effort: u32, exact: u32, loops: u32, icc: [u8], mut slot: [u64]) -> i32 {
+    let a = try { webp.Animation.new(width, height, webp.Options { quality, lossless: lossless != 0, effort, exact: exact != 0 }, icc)? } catch {
+        webp.Error.BadSize | webp.Error.BadOptions => return -2,
+    }
+    a.loops = loops
+    slot[0] = std.hot.box_new<webp.Animation>(move a)
+    0
+}
+
+/// Adds a picture. Returns 0, or -2 and drops the animation.
+@export("webp_animation_add")
+pub fn c_animation_add(handle: u64, rgba: [u8], milliseconds: u32, mut slot: [u64]) -> i32 {
+    let .Some(a) = std.hot.try_box_into_inner<webp.Animation>(handle) else { return -2 }
+    try { a.add(rgba, milliseconds)? } catch { webp.Error.BadSize | webp.Error.BadOptions => return -2 }
+    slot[0] = std.hot.box_new<webp.Animation>(move a)
+    0
+}
+
+/// Returns the same as `webp_finish_encoder`.
+@export("webp_finish_animation")
+pub fn c_finish_animation(handle: u64, mut slot: [u64]) -> i32 {
+    let .Some(a) = std.hot.try_box_into_inner<webp.Animation>(handle) else { return -2 }
+    let bytes = try { a.finish()? } catch { webp.Error.BadSize | webp.Error.BadOptions => return -2 }
+    keep_file(move bytes, mut slot)
+}
+
+/// Writes the width, the height, the size of the color profile and whether it's an animation to `info`. Returns 0, or -1 if
+/// this isn't the start of a WebP file.
+@export("webp_probe")
+pub fn c_probe(file: [u8], mut info: [u32]) -> i32 {
+    let found = try { webp.probe(file)? } catch { webp.DecodeError.Malformed | webp.DecodeError.TooLarge => return -1 }
+    info[0] = found.width
+    info[1] = found.height
+    info[2] = found.icc_size.to_u32()
+    info[3] = if found.animated { 1 } else { 0 }
+    0
+}
+
+/// Opens a still picture, or the first one of an animation, and copies its color profile to `icc`. Returns how many bytes that
+/// has, or -1 for a damaged file and -3 for one with more than `max_pixels` pixels.
+@export("webp_open_picture")
+pub fn c_open_picture(file: [u8], max_pixels: u32, mut slot: [u64], mut icc: [u8]) -> i32 {
+    let d = try { webp.RowDecoder.new(file, max_pixels.to_u64())? } catch {
+        webp.DecodeError.Malformed => return -1,
+        webp.DecodeError.TooLarge => return -3,
+    }
+    if d.icc.len() > icc.len() { return -1 }
+    let kept = std.slice.copy_bytes(mut icc, d.icc).to_i32()
+    slot[0] = std.hot.box_new<webp.RowDecoder>(move d)
+    kept
+}
+
+/// Puts the next rows of a picture in `out`, which needs room for 40 or all there are. Returns how many. After the last one that's 0,
+/// and for a damaged file -1. Both drop the picture.
+@export("webp_next_rows")
+pub fn c_next_rows(handle: u64, mut out: [u8], mut slot: [u64]) -> i32 {
+    let .Some(d) = std.hot.try_box_into_inner<webp.RowDecoder>(handle) else { return -2 }
+    let n = try { d.next(mut out)? } catch { webp.DecodeError.Malformed | webp.DecodeError.TooLarge => return -1 }
+    if n > 0 { slot[0] = std.hot.box_new<webp.RowDecoder>(move d) }
+    n.to_i32()
+}
+
+/// Opens an animation, whose pictures can have up to `max_pixels` pixels together. Writes how many times to play it and how
+/// many pictures it has to `info`. Returns the same as `webp_open_picture`.
+@export("webp_open_frames")
+pub fn c_open_frames(file: [u8], max_pixels: u32, mut slot: [u64], mut icc: [u8], mut info: [u32]) -> i32 {
+    let all = try { webp.frames(file, max_pixels.to_u64())? } catch {
+        webp.DecodeError.Malformed => return -1,
+        webp.DecodeError.TooLarge => return -3,
+    }
+    // Both factors have 32 bits at most.
+    if all.count() * (all.width.to_u64() * all.height.to_u64()) > max_pixels.to_u64() { return -3 }
+    if all.icc.len() > icc.len() { return -1 }
+    info[0] = all.loops
+    info[1] = all.count().to_u32()
+    let kept = std.slice.copy_bytes(mut icc, all.icc).to_i32()
+    slot[0] = std.hot.box_new<webp.Frames>(move all)
+    kept
+}
+
+/// Writes the next picture to `out`. Returns for how many milliseconds it's shown, -1 for a damaged file, or -2 after the last one.
+@export("webp_next_frame")
+pub fn c_next_frame(handle: u64, mut out: [u8], mut slot: [u64]) -> i32 {
+    let .Some(all) = std.hot.try_box_into_inner<webp.Frames>(handle) else { return -2 }
+    let next = try { provide { std.tasks.Tasks.Deterministic } { all.next()? } } catch { webp.DecodeError.Malformed | webp.DecodeError.TooLarge => return -1 }
+    let .Some(shown) = move next else { return -2 }
+    if shown.rgba.len() != out.len() { return -2 }
+    let _ = std.slice.copy_bytes(mut out, shown.rgba)
+    slot[0] = std.hot.box_new<webp.Frames>(move all)
+    shown.milliseconds.to_i32()
 }

@@ -1,0 +1,205 @@
+/// Animations.
+namespace webp
+
+/// Encodes an animation, one frame at a time. Frames only hold what has changed.
+pub struct Animation {
+    priv w: u64, priv h: u64, priv how: Options, priv icc: Vec<u8>
+    /// How many times to play it, or 0 for no end.
+    pub loops: u32
+    /// The last picture, and the chunks of all frames. The last one starts at `last`, and is shown for `ms` milliseconds.
+    priv now: Vec<u8>, priv frames: Vec<u8>, priv last: u64, priv ms: u32
+}
+
+pub fn Animation.new(width: u32, height: u32, how: Options, icc: [u8]) -> Animation fails { Error } {
+    let (w, h) = check(width, height, how)?
+    Animation { w, h, how, icc: icc.to_vec(), loops: 0, now: [], frames: [], last: 0, ms: 0 }
+}
+
+/// The longest that a frame can be shown.
+const LONGEST: u32 = 0xffffff
+
+/// Adds a picture, of the size of all others, which is shown for `ms` milliseconds. One like the picture before makes that one stay longer.
+pub fn Animation.add(mut a: Animation, rgba: [u8], ms: u32) fails { Error } {
+    if rgba.len() != a.w * a.h * 4 { fail .BadSize }
+    let made = frame(a.now, rgba, a.w, a.h, a.how)
+    if made.len() == 0 {
+        // Nothing has changed.
+        a.ms = std.num.min(a.ms.to_u64() + ms.to_u64(), LONGEST.to_u64()).to_u32()
+    } else {
+        a.last = a.frames.len()
+        a.frames.push_bytes(made.view_of())
+        a.ms = std.num.min(ms, LONGEST)
+        a.now = rgba.to_vec()
+    }
+    for i in 0..3u64 { a.frames[a.last + 20 + i] = ((a.ms >> (i * 8).to_u32()) & 255).to_u8() }
+}
+
+/// The file. There has to be a frame.
+@overflow(wrap)
+pub fn Animation.finish(a: Animation) -> Vec<u8> fails { Error } {
+    if a.frames.len() == 0 { fail .BadSize }
+    let out = file_new(size_of_header(a.icc) + 14 + a.frames.len())
+    put_header(mut out, a.w, a.h, 0x12, a.icc)
+    out.push_str("ANIM")
+    out.push_u32_le(6)
+    out.push_u32_le(0)
+    out.push_u16_le(std.num.min(a.loops, 0xffff).to_u16())
+    out.push_bytes(a.frames.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// How large the middle of each third of a picture gets.
+@overflow(wrap)
+priv fn sampled_size(rgba: [u8], w: u64, h: u64) -> u64 {
+    let rows = PROBE / 3 / w + 8
+    if rows * 4 > h { return encode_exact(rgba, w, h, false, 0).len() }
+    let some: Vec<u8> = Vec.with_capacity(rows * 3 * w * 4)
+    for k in 0..3u64 {
+        let top = (h - rows) * (k * 2 + 1) / 6
+        some.push_bytes(rgba[top * w * 4..(top + rows) * w * 4])
+    }
+    encode_exact(some.view_of(), w, rows * 3, false, 0).len()
+}
+
+/// Pixels to compare two versions of a frame by.
+const PROBE: u64 = 12000
+
+/// Clear the pixels of `part`, which sits at `left` and `top`, that are the same as before.
+@overflow(wrap)
+priv fn leave_out(before: [u8], now: [u8], w: u64, left: u64, top: u64, fw: u64, fh: u64, mut part: Vec<u8>) -> bool {
+    let to = part.view_of_mut()
+    let next = std.simd.u8x16.from_array([1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12])
+    let second = std.simd.u8x16.from_array([2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13])
+    let kept = false
+    for y in 0..fh {
+        let from = ((top + y) * w + left) * 4
+        let x: u64 = 0
+        while x + 4 <= fw {
+            let v = load(now, from + x * 4)
+            let d = v ^ load(before, from + x * 4)
+            d |= std.simd.u8x16.swizzle(d, next)
+            d |= std.simd.u8x16.swizzle(d, second)
+            let same = d == splat(0u8)
+            if same.bitmask() != 0 {
+                kept = true
+                std.simd.u8x16.store(std.simd.u8x16.select(same, splat(0u8), v), mut to, (y * fw + x) * 4)
+            }
+            x += 4
+        }
+        while x < fw {
+            let i = from + x * 4
+            if std.bytes.load_u32_le(before, i) == std.bytes.load_u32_le(now, i) {
+                kept = true
+                for c in 0..4u64 { to[(y * fw + x) * 4 + c] = 0u8 }
+            }
+            x += 1
+        }
+    }
+    kept
+}
+
+/// An `ANMF` chunk that turns the picture `before` into `now`.
+/// Without `before` it holds the whole picture. Empty if both are the same.
+@overflow(wrap)
+priv fn frame(before: [u8], now: [u8], w: u64, h: u64, how: Options) -> Vec<u8>
+    requires now.len() == w * h * 4 && (before.len() == 0 || before.len() == now.len()) {
+    let left: u64 = 0
+    let top: u64 = 0
+    let right = w
+    let bottom = h
+    let first = before.len() == 0
+    // Pixels can only be left alone by blending, which needs all the others to be opaque.
+    let blend = !first
+    if !first {
+        left = w
+        top = h
+        right = 0
+        bottom = 0
+        for y in 0..h {
+            let from = y * w * 4
+            if before[from..from + w * 4] == now[from..from + w * 4] { continue }
+            let x: u64 = 0
+            while x < w {
+                let i = from + x * 4
+                if x + 4 <= w {
+                    let v = load(now, i)
+                    let same = v == load(before, i)
+                    let m = same.bitmask()
+                    if m == 0xffff { x += 4; continue }
+                    // Between the edges only see-through pixels are news.
+                    if x >= left && x + 4 <= right && ((v == splat(255u8)).bitmask() & 0x8888) == 0x8888 { x += 4; continue }
+                }
+                x += 1
+                if std.bytes.load_u32_le(before, i) == std.bytes.load_u32_le(now, i) { continue }
+                let x = x - 1
+                if x < left { left = x }
+                if x >= right { right = x + 1 }
+                if now[i + 3] != 255u8 { blend = false }
+            }
+            if top == h { top = y }
+            bottom = y + 1
+        }
+        if right == 0 { return [] }
+        // Frames can only start at even places.
+        left &= 0xfffffffffffffffe
+        top &= 0xfffffffffffffffe
+    }
+    let fw = right - left
+    let fh = bottom - top
+    let part: Vec<u8> = Vec.with_capacity(fw * fh * 4)
+    for y in top..bottom { part.push_bytes(now[(y * w + left) * 4..(y * w + right) * 4]) }
+    let lossless = how.lossless
+    if blend {
+        // Leaving pixels alone breaks up patterns, which can cost more than it saves. Parts of the frame
+        // tell which is better.
+        let complete = if lossless && how.effort > 0 { part.clone() } else { [] }
+        // Lossy frames leave whole macroblocks alone, lossless ones single pixels.
+        let size: u64 = if lossless { 1 } else { 16 }
+        let across = (fw + size - 1) / size
+        let moved: Vec<u8> = Vec.filled(across, 0u8)
+        let kept = false
+        // Half transparent pixels that are sent again would mix with themselves.
+        let mixed = false
+        for row in 0..(if lossless { 0 } else { (fh + size - 1) / size }) {
+            let end = if (row + 1) * size > fh { fh } else { (row + 1) * size }
+            for x in 0..across { moved[x] = 0u8 }
+            for y in row * size..end { for x in 0..fw {
+                let i = ((top + y) * w + left + x) * 4
+                if std.bytes.load_u32_le(before, i) != std.bytes.load_u32_le(now, i) { moved[x / size] = 1u8 }
+            } }
+            for y in row * size..end { for x in 0..fw {
+                if moved[x / size] != 0u8 {
+                    let a = now[((top + y) * w + left + x) * 4 + 3]
+                    if a != 0u8 && a != 255u8 { mixed = true }
+                    continue
+                }
+                kept = true
+                for c in 0..4u64 { part[(y * fw + x) * 4 + c] = 0u8 }
+            } }
+        }
+        if mixed {
+            kept = false
+            part.clear()
+            for y in top..bottom { part.push_bytes(now[(y * w + left) * 4..(y * w + right) * 4]) }
+        }
+        if lossless { kept = leave_out(before, now, w, left, top, fw, fh, mut part) }
+        blend = kept
+        if lossless && how.effort > 0 && kept {
+            if sampled_size(complete.view_of(), fw, fh) <= sampled_size(part.view_of(), fw, fh) { part = move complete; blend = false }
+        }
+    }
+    let made = picture(part.view_of(), fw, fh, Options { quality: how.quality, lossless, effort: how.effort, exact: !blend && how.exact })
+    let size = 16 + size_of_body(made)
+    let out = std.bytes.Bytes.with_capacity(size + 8)
+    out.push_str("ANMF")
+    out.push_u32_le(size.to_u32())
+    out.push_u24_le((left / 2).to_u32())
+    out.push_u24_le((top / 2).to_u32())
+    out.push_u24_le((fw - 1).to_u32())
+    out.push_u24_le((fh - 1).to_u32())
+    // How long to show it goes here once that's known.
+    out.push_u24_le(0)
+    out.push_byte(if blend { 0u8 } else { 2u8 })
+    put_body(mut out, made)
+    std.bytes.Bytes.into_vec(move out)
+}

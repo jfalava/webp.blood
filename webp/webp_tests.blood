@@ -1,0 +1,210 @@
+namespace webp
+
+test "prefix codes follow the VP8L ranges" {
+    for v in 1..5u64 { assert prefix(v).symbol == v - 1 && prefix(v).bits == 0 }
+    // Symbol 4 stands for 5 and 6, symbol 5 for 7 and 8.
+    assert prefix(5).symbol == 4 && prefix(5).bits == 1 && prefix(5).extra == 0
+    assert prefix(8).symbol == 5 && prefix(8).extra == 1
+    assert prefix(4096).symbol == 23
+    assert prefix(1048576).symbol == 39
+}
+
+test "code lengths stay within the limit and form a full code" {
+    // Fibonacci counts would need a code far longer than 15 bits.
+    let counts = [0u32; 30]
+    let a: u32 = 1
+    let b: u32 = 1
+    for i in 0..30u64 { counts[i] = a; let c = a + b; a = b; b = c }
+    for limit in 7..16u32 {
+        let lengths = [0u8; 30]
+        code_lengths(counts, limit, mut lengths)
+        let room: u32 = 0
+        for l in lengths {
+            assert l > 0u8 && l.to_u32() <= limit
+            room += 1u32 << (limit - l.to_u32())
+        }
+        assert room == 1u32 << limit
+    }
+}
+
+test "close pixels get the short distance codes" {
+    assert distance_code(100, 100) == 1
+    assert distance_code(1, 100) == 2
+    assert distance_code(101, 100) == 3
+    assert distance_code(99, 100) == 4
+    assert distance_code(50, 100) == 170
+}
+
+test "a flat picture takes a few dozen bytes" {
+    let rgba: Vec<u8> = Vec.filled(200 * 100 * 4, 255u8)
+    let out = encode_exact(rgba.view_of(), 200, 100, true, 1)
+    assert out[0] == 0x2fu8
+    assert out.len() < 64
+}
+
+test "files are padded to even sizes" {
+    let out = std.bytes.Bytes.new()
+    put_chunk(mut out, "VP8L", [1u8, 2u8, 3u8])
+    assert out.len() == 12
+    assert out.view_of()[4] == 3u8 && out.view_of()[11] == 0u8
+}
+
+test "a frame holds only what changed, from an even place" {
+    let before: Vec<u8> = Vec.filled(64 * 64 * 4, 255u8)
+    let now = before.clone()
+    now[(21 * 64 + 13) * 4] = 0u8
+    let how = Options { quality: 0.0, lossless: true, effort: 1, exact: true }
+    let f = frame(before.view_of(), now.view_of(), 64, 64, how)
+    // Left and top are halved, width and height one less.
+    assert f[8] == 6u8 && f[11] == 10u8 && f[14] == 1u8 && f[17] == 1u8
+    assert frame(before.view_of(), before.view_of(), 64, 64, how).len() == 0
+}
+
+/// Smooth colours with some noise, a flat corner and a bit of alpha.
+@overflow(wrap)
+priv fn test_picture(w: u64, h: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255u8)
+    let r = seed
+    for y in 0..h { for x in 0..w {
+        r = r * 6364136223846793005 + 1442695040888963407
+        let i = (y * w + x) * 4
+        if x < w / 3 && y < h / 2 { continue }
+        out[i] = ((x + (r >> 60)) & 255).to_u8()
+        out[i + 1] = ((x + y + (r >> 58 & 7)) & 255).to_u8()
+        out[i + 2] = ((y * 2 + (r >> 50 & 15)) & 255).to_u8()
+        if x > w / 2 && y > h / 2 { out[i + 3] = (y & 255).to_u8() }
+    } }
+    out
+}
+
+test "decoding gives the pixels back, on any number of threads" {
+    // The last one is large enough for a second thread.
+    for size in [[1u64, 1u64], [5u64, 3u64], [40u64, 70u64], [401u64, 303u64]] {
+        let rgba = test_picture(size[0], size[1], 7)
+        for effort in 0..3u32 {
+            let how = Options { quality: 0.0, lossless: true, effort, exact: true }
+            let made = provide { std.tasks.Tasks.Deterministic } { must(move try encode(rgba.view_of(), size[0].to_u32(), size[1].to_u32(), how, [])) }
+            let one = provide { std.tasks.Tasks.Deterministic } { try decode(made.view_of(), 200000) }
+            match one { .Ok(p) => assert p.rgba == rgba && p.width.to_u64() == size[0], .Err(_) => assert false }
+            let several = provide { std.tasks.PoolTasks } { try decode(made.view_of(), 200000) }
+            match several { .Ok(p) => assert p.rgba == rgba, .Err(_) => assert false }
+            // Half a file is refused either way.
+            let half = made.view_of()[0..made.len() / 2]
+            assert (provide { std.tasks.Tasks.Deterministic } { try decode(half, 200000) }).is_err()
+            assert (provide { std.tasks.PoolTasks } { try decode(half, 200000) }).is_err()
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn scribble(w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255u8)
+    let seed: u32 = 1
+    for i in 0..w * h {
+        // Waves with noise that comes and goes.
+        seed = seed * 1103515245 + 12345
+        let noise = (seed >> 16) & (if (i / 97) & 64 != 0 { 63u32 } else { 3u32 })
+        for c in 0..3u64 { out[i * 4 + c] = (((i % w * (c + 1) + i / w * 3) & 127).to_u32() + noise).to_u8() }
+        if i % 7919 < 40 { out[i * 4 + 3] = (i & 255).to_u8() }
+    }
+    move out
+}
+
+priv fn must(move made: Result<Vec<u8>, Error>) -> Vec<u8> { match move made { .Ok(v) => v, .Err(_) => [] } }
+
+/// The file from a [[RowEncoder]] that gets 32 rows at a time.
+priv fn in_rows(rgba: [u8], w: u64, h: u64, how: Options) -> Vec<u8> {
+    must(try {
+        let e = RowEncoder.new(w.to_u32(), h.to_u32(), how, [])?
+        let at: u64 = 0
+        while at < rgba.len() {
+            let end = std.num.min(at + w * 128, rgba.len())
+            e.add(rgba[at..end])?
+            at = end
+        }
+        e.finish()?
+    })
+}
+
+test "decoding by rows gives the same pixels" {
+    // Around the ends of macroblocks, as the last rows come together with some of those before.
+    for size in [[1u64, 1u64], [70u64, 15u64], [33u64, 16u64], [50u64, 17u64], [16u64, 23u64], [40u64, 90u64]] {
+        let (w, h) = (size[0], size[1])
+        for kind in 0..3u32 {
+            let rgba = test_picture(w, h, 3)
+            if kind < 2 { for i in 0..w * h { rgba[i * 4 + 3] = 255u8 } }
+            let how = Options { quality: 80.0, lossless: kind == 0, effort: 0, exact: false }
+            let file = provide { std.tasks.Tasks.Deterministic } { must(move try encode(rgba.view_of(), w.to_u32(), h.to_u32(), how, [])) }
+            let got: Vec<u8> = []
+            let d = RowDecoder.new(file, w * h)?
+            let room: Vec<u8> = Vec.filled(40 * w * 4, 0u8)
+            loop {
+                let n = d.next(mut room.view_of_mut())?
+                if n == 0 { break }
+                got.push_bytes(room.view_of()[0..n * w * 4])
+            }
+            assert got == provide { std.tasks.Tasks.Deterministic } { decode(file, w * h)? }.rgba
+        }
+    }
+}
+
+test "threads don't change a wide lossy file" {
+    provide { std.tasks.PoolTasks } {
+        let rgba = scribble(600, 460)
+        for effort in 0..3u32 {
+            let how = Options { quality: 70.0, lossless: false, effort, exact: true }
+            let one = in_rows(rgba.view_of(), 600, 460, how)
+            for n in [1u64, 2u64, 4u64] { assert file_of(picture_on(rgba.view_of(), 600, 460, how, n), 600, 460, []).view_of() == one.view_of() }
+        }
+    }
+}
+
+test "threads don't change a tall lossy file" {
+    provide { std.tasks.PoolTasks } {
+        let rgba = scribble(90, 3000)
+        for effort in 0..3u32 {
+            let how = Options { quality: 70.0, lossless: false, effort, exact: true }
+            let one = in_rows(rgba.view_of(), 90, 3000, how)
+            for n in [1u64, 2u64, 4u64] { assert file_of(picture_on(rgba.view_of(), 90, 3000, how, n), 90, 3000, []).view_of() == one.view_of() }
+        }
+    }
+}
+
+test "black and white text stays sharp at the highest quality" {
+    // Large coefficients are worth more than 32 bits hold, which once left them out.
+    let rgba: Vec<u8> = Vec.filled(64 * 64 * 4, 255u8)
+    for i in 0..4096u64 { if (i / 256 + i % 64 / 4 * 7) % 3 == 0 { for c in 0..3u64 { rgba[i * 4 + c] = 0u8 } } }
+    for effort in 0..3u32 {
+        let file = in_rows(rgba.view_of(), 64, 64, Options { quality: 100.0, lossless: false, effort, exact: true })
+        let made = provide { std.tasks.Tasks.Deterministic } { try decode(file.view_of(), 4096) }
+        match made { .Ok(p) => { for i in 0..rgba.len() { let d = p.rgba[i].to_i32() - rgba[i].to_i32(); assert d < 8 && d > -8 } }, .Err(_) => assert false }
+    }
+}
+
+test "every frame of an animation comes back, and a limit holds" {
+    provide { std.tasks.PoolTasks } {
+        let how = Options { quality: 0.0, lossless: true, effort: 1, exact: true }
+        let made = try {
+            let a = Animation.new(50, 40, how, [7u8, 8u8, 9u8])?
+            a.loops = 3
+            for i in 0..7u64 { a.add(test_picture(50, 40, i / 2), 20)? }
+            a.finish()?
+        }
+        let file = must(move made)
+        let info = try probe(file.view_of()[0..41])
+        match info { .Ok(i) => assert i.animated && i.width == 50 && i.height == 40 && i.icc_size == 3, .Err(_) => assert false }
+        assert (try decode(file.view_of(), 1999)) is .Err(.TooLarge)
+        let read = try {
+            let all = frames(file.view_of(), 2000)?
+            assert all.count() == 4 && all.loops == 3 && all.icc == [7u8, 8u8, 9u8]
+            for k in 0..4u64 {
+                let .Some(shown) = all.next()? else { assert false; continue }
+                assert shown.rgba == test_picture(50, 40, k)
+                // The same picture twice is one that stays longer.
+                assert shown.milliseconds == (if k < 3 { 40 } else { 20 })
+            }
+            assert all.next()? is .None
+        }
+        assert read is .Ok(_)
+    }
+}

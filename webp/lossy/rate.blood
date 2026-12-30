@@ -117,24 +117,38 @@ priv struct Weights { a: simd<f32, 8>, b: simd<f32, 8> }
 
 /// `weight` is what a squared error counts, `worth` a bit. Errors in fine detail show less, so they
 /// count less.
-priv fn weights_of(weight: i32, worth: u32, plain: bool) -> Weights {
+priv fn weights_of(weight: i32, worth: f32, flat: i32) -> Weights {
     let w = [0.0f32; 16]
-    for n in 0..16u64 { w[n] = (weight * (if plain { 24i32 } else { SEEN[n] })).to_f32() / 24.0 / worth.to_f32() }
+    for n in 0..16u64 { w[n] = weight.to_f32() * (SEEN[n] * (64 - flat) + 24 * flat).to_f32() / 1536.0 / worth }
     let a = [0.0f32; 8]
     let b = [0.0f32; 8]
     for n in 0..8u64 { a[n] = w[n]; b[n] = w[8 + n] }
     Weights { a: std.simd.f32x8.from_array(a), b: std.simd.f32x8.from_array(b) }
 }
 
-/// What it's worth to have coefficients of `size` restored as `made` rather than as nothing.
+/// The most a level may be worth. That's far more than sending it costs, and 16 of them fit in 32 bits.
+const TREASURE: f32 = 33554432.0
+
+/// What it's worth to have coefficients of `size` restored as `made` rather than as nothing, and in `more` as another `step`.
 @inline(always)
 @overflow(wrap)
-priv fn gains(size: simd<i16, 16>, made: simd<i16, 16>, w: Weights, mut out: [i32; 16]) {
+priv fn gains(size: simd<i16, 16>, made: simd<i16, 16>, step: simd<i16, 16>, w: Weights, mut out: [i32; 16], mut more: [i32; 16]) {
     let m = halves(made)
     let d = halves(size + size - made)
-    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(m.a)) * std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(d.a)) * w.a), mut out, 0)
-    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(m.b)) * std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(d.b)) * w.b), mut out, 8)
+    // The difference between the two is small, so it's worked out on its own.
+    let s = halves(step)
+    let e = halves(size + size - made - made - step)
+    let most = all(TREASURE)
+    let a = at_most(floats(m.a) * floats(d.a) * w.a, most)
+    let b = at_most(floats(m.b) * floats(d.b) * w.b, most)
+    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(a), mut out, 0)
+    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(b), mut out, 8)
+    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(a + floats(s.a) * floats(e.a) * w.a), mut more, 0)
+    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(b + floats(s.b) * floats(e.b) * w.b), mut more, 8)
 }
+
+@inline(always)
+priv fn floats(v: simd<i16, 8>) -> simd<f32, 8> { std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(v)) }
 
 /// More than any score.
 const DEAR: i32 = 1 << 30
@@ -155,8 +169,7 @@ priv fn refine(c: simd<i16, 16>, s: Steps, w: Weights, r: Rates, kind: u64, firs
     let low = std.simd.i16x16.to_array(under)
     let gain = [0i32; 16]
     let more = [0i32; 16]
-    gains(size, made, w, mut gain)
-    gains(size, made + s.step, w, mut more)
+    gains(size, made, s.step, w, mut gain, mut more)
     // For the lower and the upper level of every place: the best score, the context it leads to and
     // which of the two levels before it came from.
     let begin = (kind * 8 + first) * 3 + near

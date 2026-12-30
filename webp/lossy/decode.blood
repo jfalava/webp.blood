@@ -5,7 +5,7 @@ priv fn pinned(v: i32, top: i32) -> u64 { (if v < 0 { 0i32 } else if v > top { t
 /// How many rows of macroblocks are kept while decoding.
 const ROWS_KEPT: u64 = 4
 
-/// From how many bytes on a picture counts as full of levels.
+/// From how many bytes on a picture counts as full of levels. WebAssembly has no way to choose without a jump, so it doesn't gain from that.
 const DENSE: u64 = 3000
 
 /// Copy `count` bytes from `from` to `to`, further up. The count is a multiple of 32.
@@ -94,7 +94,7 @@ priv fn read_amounts(data: [u8], dense: bool, look: Look, probs: [u8; 4096], lin
             beside = beside & keep
         } else {
             let steps = look.steps[row.blocks[mx].part.to_u64()]
-            let (a, b) = if dense { read_many(mut now.from[own], data, probs, links, whole, steps, mut now.above[mx], mut beside, mut row.levels[used]) }
+            let (a, b) = if !on_wasm() && dense { read_many(mut now.from[own], data, probs, links, whole, steps, mut now.above[mx], mut beside, mut row.levels[used]) }
                 else { read_few(mut now.from[own], data, probs, links, whole, steps, mut now.above[mx], mut beside, mut row.levels[used]) }
             has = a
             further = b
@@ -150,9 +150,9 @@ priv fn paint_row(mut c: Canvas, look: Look, my: u64, mut row: Row) {
     }
 }
 
-/// Smooth what can be after painting row `my`, and put it out.
+/// Smooth what can be after painting row `my`, and put it out. `out` starts at row `top` of the picture.
 @overflow(wrap)
-priv fn finish_rows(mut c: Canvas, look: Look, my: u64, mut out: Vec<u8>) {
+priv fn finish_rows(mut c: Canvas, look: Look, my: u64, top: u64, mut out: [u8]) {
     let stride = c.stride
     let apart = c.apart
     let luma = c.slot * 16 * stride + 32
@@ -179,7 +179,7 @@ priv fn finish_rows(mut c: Canvas, look: Look, my: u64, mut out: Vec<u8>) {
             c.px[i - 1] = c.px[i]
             c.px[i + last + 1] = c.px[i + last]
         }
-        convert_rows(c.px, first, one, two, apart, stride, c.w, pair, mut out.view_of_mut(), done * c.w * 4, mut c.spare.view_of_mut())
+        convert_rows(c.px, first, one, two, apart, stride, c.w, pair, mut out, (done - top) * c.w * 4, mut c.spare.view_of_mut())
         c.done += if pair { 2 } else { 1 }
     }
 }
@@ -269,8 +269,8 @@ priv fn read_head(data: [u8], w: u64, h: u64, mut probs: [u8; 4096], mut links: 
     for i in 0..PROBS { if bit(mut r, data, UPDATE_PROB[i].to_u64()) { given[i] = prob_of(mut r, data).to_u8() } }
     spread_probs(given, mut probs)
     // Worth preparing if there are enough levels.
-    let dense = data.len() > DENSE
-    if dense { links_of(mut probs, mut links) }
+    let dense = !on_wasm() && data.len() > DENSE
+    if !on_wasm() && dense { links_of(mut probs, mut links) }
     let skips = bit(mut r, data, 128)
     let skip_prob = if skips { prob_of(mut r, data) } else { 1u64 }
 
@@ -286,22 +286,44 @@ priv fn read_head(data: [u8], w: u64, h: u64, mut probs: [u8; 4096], mut links: 
         guesses: Guesses { from: r, above: Vec.filled(across * 4, 0u8) }, amounts: Amounts { from: move readers, above: Vec.filled(across, 0u32) } }
 }
 
-/// Decode the payload of a `VP8 ` chunk of `w` x `h` pixels to RGBA.
-@overflow(wrap)
-priv fn read_lossy(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
+/// A picture that is decoded a row of macroblocks at a time. `my` is the next one.
+priv struct Rolling { probs: [u8; 4096], links: [u64; 4096], head: Opening, row: Row, c: Canvas, my: u64 }
+
+/// Room for the rows of pixels that `rolling_next` puts out: up to 32 the last time, and 7 that the filter held back.
+const MOST_ROWS: u64 = 40
+
+priv fn rolling_new(data: [u8], w: u64, h: u64) -> Rolling fails { Broken } {
     let probs = [0u8; 4096]
     let links = [0u64; 4096]
     let head = read_head(data, w, h, mut probs, mut links)?
-    let look = head.look
-    let row = row_of(look.across)
-    let c = canvas_of(w, h, look)
+    let row = row_of(head.look.across)
+    let c = canvas_of(w, h, head.look)
+    Rolling { probs, links, head: move head, row: move row, c: move c, my: 0 }
+}
+
+/// Put the next rows of pixels at the start of `out`, and return how many. The first time that may be none.
+@overflow(wrap)
+priv fn rolling_next(mut r: Rolling, data: [u8], mut out: [u8]) -> u64 fails { Broken } {
+    let top = r.c.done
+    let look = r.head.look
+    read_guesses(data, r.head.rules, mut r.head.guesses, mut r.row)?
+    read_amounts(data, r.head.rules.dense, look, r.probs, r.links, r.my, mut r.head.amounts, mut r.row)?
+    paint_row(mut r.c, look, r.my, mut r.row)
+    finish_rows(mut r.c, look, r.my, top, mut out)
+    next_slot(mut r.c)
+    r.my += 1
+    r.c.done - top
+}
+
+/// Decode the payload of a `VP8 ` chunk of `w` x `h` pixels to RGBA.
+@overflow(wrap)
+priv fn read_lossy(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
+    let r = rolling_new(data, w, h)?
     let out: Vec<u8> = Vec.filled(w * h * 4, 0u8)
-    for my in 0..c.down {
-        read_guesses(data, head.rules, mut head.guesses, mut row)?
-        read_amounts(data, head.rules.dense, look, probs, links, my, mut head.amounts, mut row)?
-        paint_row(mut c, look, my, mut row)
-        finish_rows(mut c, look, my, mut out)
-        next_slot(mut c)
+    while r.my < r.c.down {
+        let from = r.c.done * w * 4
+        let to = out.view_of_mut()
+        let _ = rolling_next(mut r, data, mut to[from..w * h * 4])?
     }
     out
 }

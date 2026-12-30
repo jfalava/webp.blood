@@ -116,3 +116,66 @@ priv fn lay_four(v: simd<u8, 16>, mut rgba: [u8], at: u64) {
     let keep = std.simd.u8x16.from_array([255u8, 255u8, 255u8, 0u8, 255u8, 255u8, 255u8, 0u8, 255u8, 255u8, 255u8, 0u8, 255u8, 255u8, 255u8, 0u8])
     std.simd.u8x16.store((load(rgba, at) & keep) | (v & (keep ^ splat(255u8))), mut rgba, at)
 }
+
+/// What a decoder guesses for pixel `x` of row `y` by `filter`, as in `set_alpha`.
+@inline(always)
+@overflow(wrap)
+priv fn alpha_guess(alpha: [u8], w: u64, x: u64, y: u64, filter: u32) -> u8 {
+    let i = y * w + x
+    if filter == 0 || i == 0 { return 0u8 }
+    if y == 0 || filter == 1 && x > 0 { return alpha[i - 1] }
+    if x == 0 || filter == 2 { return alpha[i - w] }
+    clip(alpha[i - 1].to_i32() + alpha[i - w].to_i32() - alpha[i - w - 1].to_i32())
+}
+
+/// The filter that leaves the least to send if every value is coded on its own, and 0 for alpha of few values, which copies
+/// and palettes suit better.
+@overflow(wrap)
+priv fn alpha_filter(alpha: [u8], w: u64, h: u64, logs: [u32]) -> u32 {
+    let met = [0u32; 1024]
+    // Every fourth row of large pictures tells enough.
+    let step: u64 = if w * h > 65536 { 4 } else { 1 }
+    let y: u64 = 0
+    while y < h {
+        for x in 0..w { for f in 0..4u32 { met[f.to_u64() * 256 + (alpha[y * w + x] - alpha_guess(alpha, w, x, y, f)).to_u64()] += 1 } }
+        y += step
+    }
+    let values: u32 = 0
+    for i in 0..256u64 { if met[i] > 0 { values += 1 } }
+    if values <= 16 { return 0 }
+    let best: u32 = 0
+    let most: u64 = 0
+    for f in 0..4u32 {
+        // All have as many values, so the one with the largest sum of n log n takes the fewest bits.
+        let sum: u64 = 0
+        for i in 0..256u64 { let n = met[f.to_u64() * 256 + i]; if n > 0 { sum += n.to_u64() * log2(logs, n).to_u64() } }
+        if sum > most { most = sum; best = f }
+    }
+    best
+}
+
+/// Alpha as the green of a lossless picture without its 5-byte header, after the byte that says so.
+@overflow(wrap)
+priv fn alpha_packed(alpha: [u8], w: u64, h: u64, level: u32, filter: u32) -> Vec<u8> {
+    let held: Vec<u8> = Vec.filled(w * h * 4 + PAD, 0u8)
+    let to = held.view_of_mut()
+    for y in 0..h { for x in 0..w {
+        let i = y * w + x
+        to[i * 4 + 1] = alpha[i] - alpha_guess(alpha, w, x, y, filter)
+        to[i * 4 + 3] = 255u8
+    } }
+    let stream = provide { Alone } { encode_over(mut to, w, h, true, level) }
+    let out: Vec<u8> = Vec.with_capacity(stream.len() - 4)
+    out.push((1 | (filter << 2)).to_u8())
+    out.push_bytes(stream.view_of()[5..stream.len()])
+    out
+}
+
+/// What an `ALPH` chunk holds. `level` is the effort for the colours.
+priv fn pack_alpha(alpha: [u8], w: u64, h: u64, level: u32) -> Vec<u8> {
+    let filter = alpha_filter(alpha, w, h, logs_new().table)
+    let guessed = alpha_packed(alpha, w, h, level, filter)
+    if filter == 0 || level == 0 { return guessed }
+    let plain = alpha_packed(alpha, w, h, level, 0)
+    if plain.len() < guessed.len() { plain } else { guessed }
+}

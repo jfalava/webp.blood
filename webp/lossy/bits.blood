@@ -242,18 +242,40 @@ priv fn code_one(mut a: Lane, ta: [u8], n: u64, probs: [u8; 4096]) {
     a.stand = sa
 }
 
+/// A coder for every `ways`th row from `k` on, with room for what they usually come to.
+@overflow(wrap)
+priv fn lane_for(p: Coded, k: u64) -> Lane {
+    let size: u64 = 0
+    let my = k
+    while my < p.rows.len() { size += p.rows[my].tokens.len(); my += p.ways }
+    lane_new(size / 64 + 64)
+}
+
+/// Code what is left of a partition: row `my` from its token `from` on and every `ways`th after it. Do that together
+/// with the head, which is at `at`, if that has more to come.
+@overflow(wrap)
+priv fn code_left(mut c: Lane, p: Coded, my: u64, from: u64, mut head: Lane, first: [u8], mut at: u64) {
+    let k = my
+    let start = from * 2
+    while k < p.rows.len() {
+        let tokens = p.rows[k].tokens.view_of()
+        code_rest(mut c, tokens[start..tokens.len()], mut head, first, mut at, p.table)
+        start = 0
+        k += p.ways
+    }
+}
+
 /// Code every `n`th partition from `i` on. The first also codes the head and returns it last.
 @overflow(wrap)
 priv fn code_share(p: Coded, i: u64, n: u64) -> Vec<Vec<u8>> {
     let out: Vec<Vec<u8>> = []
     let head = Lane { stand: p.head.stand, words: if i == 0 { p.head.words.view_of().to_vec() } else { [] } }
-    let first = p.names.view_of()
+    let first = if i == 0 { p.names.view_of() } else { p.names[0..0] }
     let at: u64 = 0
     let k = i
-    while k < p.lists.len() {
-        let list = p.lists[k].view_of()
-        let c = lane_new(list.len() / 64 + 64)
-        if k == 0 { code_rest(mut c, list, mut head, first, mut at, p.table) } else { code_one(mut c, list, list.len() / 2, p.table) }
+    while k < p.ways {
+        let c = lane_for(p, k)
+        code_left(mut c, p, k, 0, mut head, first, mut at)
         out.push(lane_finish(move c))
         k += n
     }
@@ -269,29 +291,41 @@ priv fn code_share(p: Coded, i: u64, n: u64) -> Vec<Vec<u8>> {
 /// longer than one.
 @overflow(wrap)
 priv fn code_all(p: Coded) -> Vec<Vec<u8>> {
-    if p.lists.len() == 1 { return code_share(p, 0, 1) }
-    let ta = p.lists[0].view_of()
-    let tb = p.lists[1].view_of()
-    let tc = p.lists[2].view_of()
-    let td = p.lists[3].view_of()
+    if p.ways == 1 { return code_share(p, 0, 1) }
     let first = p.names.view_of()
-    let head = Lane { stand: p.head.stand, words: p.head.words.view_of().to_vec() }
-    let a = lane_new(ta.len() / 64 + 64)
-    let b = lane_new(tb.len() / 64 + 64)
-    let c = lane_new(tc.len() / 64 + 64)
-    let d = lane_new(td.len() / 64 + 64)
-    let n = ta.len()
-    for k in 1..4u64 { if p.lists[k].len() < n { n = p.lists[k].len() } }
-    n = n / 2
     let size = first.len() / 2
-    let at = if n < size { n } else { size }
-    code_five(mut a, mut b, mut c, mut d, mut head, ta, tb, tc, td, first, at, p.table)
-    code_four(mut a, mut b, mut c, mut d, ta[at * 2..n * 2], tb[at * 2..n * 2], tc[at * 2..n * 2], td[at * 2..n * 2], n - at, p.table)
-    // What is left of each, together with the head if that has more to come.
-    code_rest(mut a, ta[n * 2..ta.len()], mut head, first, mut at, p.table)
-    code_rest(mut b, tb[n * 2..tb.len()], mut head, first, mut at, p.table)
-    code_rest(mut c, tc[n * 2..tc.len()], mut head, first, mut at, p.table)
-    code_rest(mut d, td[n * 2..td.len()], mut head, first, mut at, p.table)
+    let head = Lane { stand: p.head.stand, words: p.head.words.view_of().to_vec() }
+    let a = lane_for(p, 0)
+    let b = lane_for(p, 1)
+    let c = lane_for(p, 2)
+    let d = lane_for(p, 3)
+    let at: u64 = 0
+    // The row each is in and its next token there. They go on together until one is through with its rows.
+    let row = [0u64, 1u64, 2u64, 3u64]
+    let from = [0u64; 4]
+    loop {
+        let n = 0xffffffffffffffffu64
+        for k in 0..4u64 {
+            while row[k] < p.rows.len() && from[k] * 2 == p.rows[row[k]].tokens.len() { row[k] += 4; from[k] = 0 }
+            let left = if row[k] < p.rows.len() { p.rows[row[k]].tokens.len() / 2 - from[k] } else { 0u64 }
+            if left < n { n = left }
+        }
+        if n == 0 { break }
+        if at < size && size - at < n { n = size - at }
+        let ta = p.rows[row[0]].tokens[from[0] * 2..(from[0] + n) * 2]
+        let tb = p.rows[row[1]].tokens[from[1] * 2..(from[1] + n) * 2]
+        let tc = p.rows[row[2]].tokens[from[2] * 2..(from[2] + n) * 2]
+        let td = p.rows[row[3]].tokens[from[3] * 2..(from[3] + n) * 2]
+        if at < size {
+            code_five(mut a, mut b, mut c, mut d, mut head, ta, tb, tc, td, first[at * 2..(at + n) * 2], n, p.table)
+            at += n
+        } else { code_four(mut a, mut b, mut c, mut d, ta, tb, tc, td, n, p.table) }
+        for k in 0..4u64 { from[k] += n }
+    }
+    code_left(mut a, p, row[0], from[0], mut head, first, mut at)
+    code_left(mut b, p, row[1], from[1], mut head, first, mut at)
+    code_left(mut c, p, row[2], from[2], mut head, first, mut at)
+    code_left(mut d, p, row[3], from[3], mut head, first, mut at)
     code_one(mut head, first[at * 2..size * 2], size - at, p.table)
     [lane_finish(move a), lane_finish(move b), lane_finish(move c), lane_finish(move d), lane_finish(move head)]
 }

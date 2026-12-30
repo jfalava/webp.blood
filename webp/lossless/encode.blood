@@ -1,6 +1,6 @@
 namespace webp
 
-pub const MAX_SIDE: u64 = 16384
+const MAX_SIDE: u64 = 16384
 
 /// One histogram or code table holds the five VP8L alphabets one after another.
 const RED: u64 = 0
@@ -41,11 +41,11 @@ priv struct Effort {
     small: u64, square: u64
 }
 
-/// 0 stands for `HALF` here, 1 is the everyday setting and 2 makes the smallest files.
+/// 0 is quick, 1 is the everyday setting and 2 makes the smallest files.
 priv fn effort_of(level: u32) -> Effort {
     if level == 0 { return Effort { first: 1, depth: 2, good: 32, hard: false, again: 0, brisk: false, calm: 2, rows: 8, groups: 16, tile: 5, rounds: 2, quick: 2, photo_tile: 6, photo_again: 0, small: 300000, square: 5 } }
-    if level == 1 { return Effort { first: 3, depth: 8, good: 32, hard: false, again: 1, brisk: true, calm: 4, rows: 2, groups: 20, tile: 4, rounds: 4, quick: 2, photo_tile: 4, photo_again: 0, small: 1048576, square: 4 } }
-    Effort { first: 3, depth: 32, good: 32, hard: false, again: 2, brisk: false, calm: 4, rows: 1, groups: 32, tile: 5, rounds: 4, quick: 2, photo_tile: 4, photo_again: 1, small: 524288, square: 4 }
+    if level == 1 { return Effort { first: 3, depth: 8, good: 32, hard: false, again: 2, brisk: true, calm: 4, rows: 1, groups: 32, tile: 4, rounds: 4, quick: 2, photo_tile: 4, photo_again: 0, small: 1048576, square: 4 } }
+    Effort { first: 3, depth: 100, good: 200, hard: false, again: 3, brisk: false, calm: 4, rows: 1, groups: 32, tile: 5, rounds: 4, quick: 2, photo_tile: 4, photo_again: 2, small: 524288, square: 4 }
 }
 
 @derive(Copy)
@@ -1318,9 +1318,9 @@ priv fn flat(px: [u8], w: u64, h: u64) -> bool {
 }
 
 /// Encode RGBA pixels as a VP8L bitstream, the payload of a `VP8L` chunk. `exact` keeps the colour
-/// of fully transparent pixels. `level` is an effort as in `Options`.
+/// of fully transparent pixels. `level` is an effort from 0 to 2.
 @overflow(wrap)
-pub fn encode(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8>
+priv fn encode_exact(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8>
     requires w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE && rgba.len() == w * h * 4 {
     let held: Vec<u8> = Vec.with_capacity(rgba.len() + PAD)
     held.push_bytes(rgba)
@@ -1342,7 +1342,7 @@ priv fn encode_on(rgba: [u8], w: u64, h: u64, exact: bool, level: u32, most: u64
     let held: Vec<u8> = Vec.with_capacity(rgba.len() + PAD)
     held.push_bytes(rgba)
     for _ in 0..PAD { held.push(0u8) }
-    if level < 2 || level == HALF { return provide { Several(most) } { encode_at(mut held.view_of_mut(), w, h, exact, level, true) } }
+    if level < 2 { return provide { Several(most) } { encode_at(mut held.view_of_mut(), w, h, exact, level, true) } }
     // As in `encode_over`, but both at once.
     let (quick, thorough) = scope {
         let task = fork { careful(rgba, w, h, exact) }
@@ -1355,12 +1355,7 @@ priv fn encode_on(rgba: [u8], w: u64, h: u64, exact: bool, level: u32, most: u64
 /// `encode` for pixels that aren't needed afterwards: it works in `held`, which has `PAD` spare bytes.
 @overflow(wrap)
 priv fn encode_over(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8> needs { Hands } {
-    if level == 0 {
-        let file = rapid(held[0..w * h * 4], w, h, exact)
-        let size = std.bytes.load_u32_le(file.view_of(), 16).to_u64()
-        return file.view_of()[FRONT..FRONT + size].to_vec()
-    }
-    if level < 2 || level == HALF { return encode_at(mut held, w, h, exact, level, true) }
+    if level < 2 { return encode_at(mut held, w, h, exact, level, true) }
     // Searching harder doesn't always find more. What effort 1 finds is cheap to compare with.
     let again = held.to_vec()
     let quick = encode_at(mut again.view_of_mut(), w, h, exact, 1, false)
@@ -1369,9 +1364,8 @@ priv fn encode_over(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> 
 }
 
 @overflow(wrap)
-priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, given: u32, brisk: bool) -> Vec<u8> needs { Hands } {
+priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, level: u32, brisk: bool) -> Vec<u8> needs { Hands } {
     let n = w * h
-    let level: u32 = if given == HALF { 0 } else { given }
     let effort = effort_of(level)
     effort.brisk = brisk && effort.brisk
     let opaque = to_bgra(mut held[0..n * 4], exact)
@@ -1386,12 +1380,13 @@ priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, given: u32, brisk
     let start = bits_finish(move head)
 
     let small = n <= effort.small
-    let palette = palette_of(held, n)
-    let colours = palette.colours.view_of()
+    let Palette { colours: list, found, sorted } = palette_of(held, n)
+    let colours = list.view_of()
     let none: Vec<u32> = []
     let pack = packing(colours.len())
     let across = (w + (1 << pack) - 1) >> pack
-    let places: Vec<u8> = if colours.len() > 0 { indexed(palette.found.view_of(), palette.sorted, w, h, colours.len()) } else { [] }
+    let places: Vec<u8> = if colours.len() > 0 { indexed(found.view_of(), sorted, w, h, colours.len()) } else { [] }
+    found = []
     // Larger pictures that aren't flat are tried in every way below, which is surer than a guess.
     if colours.len() > 0 && (!small || level == 0 || level == 1 && (n <= 65536 || flat(held, w, h))) {
         // Many colours that change little, as in grey photos, are better predicted.
@@ -1404,19 +1399,24 @@ priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, given: u32, brisk
                 // A part done quickly tells which is better. That finds fewer copies, which matter more without predicting.
                 let some = Trial { w, h, across, rows: (h + 7) / 8, bands: 1 }
                 let sizes = Hands.tries_of([way, other], false, some, start.view_of(), held, places.view_of(), colours, logs, effort_of(0))
-                return try_way(if sizes[1].size * 85 < sizes[0].size * 100 { other } else { way }, true, some, start.view_of(), held, places.view_of(), colours, logs, effort).file
+                let better = if sizes[1].size * 85 < sizes[0].size * 100 { other } else { way }
+                if better.indexed { let _ = std.slice.copy_bytes(mut held, places) }
+                places = []
+                return attempt(better.tile, start.view_of(), mut held, if better.indexed { across } else { w }, h, if better.indexed { colours } else { none.view_of() }, logs, effort, better).file
             }
             return smaller_of([way, other], Trial { w, h, across, rows: h, bands: 1 }, start.view_of(), held, places.view_of(), colours, logs, effort)
         }
+        // Only one of the two is needed from here on. `held` has room for the places, which saves memory.
+        if way.indexed { let _ = std.slice.copy_bytes(mut held, places) }
+        places = []
         if way.indexed && way.predict == 0 && colours.len() > 16 && n <= ORDERED {
             // Places in any order do. The list takes less with similar colours next to each other.
             let order = [0u8; 256]
             let near = by_likeness(colours, mut order)
-            let to = places.view_of_mut()
-            for i in 0..n { to[i * 4 + 1] = order[to[i * 4 + 1].to_u64()] }
-            return attempt(effort.square, start.view_of(), mut places.view_of_mut(), across, h, near.view_of(), logs, effort, way).file
+            for i in 0..n { held[i * 4 + 1] = order[held[i * 4 + 1].to_u64()] }
+            return attempt(effort.square, start.view_of(), mut held, across, h, near.view_of(), logs, effort, way).file
         }
-        if way.indexed { return attempt(if way.predict > 0 { 4 } else { effort.square }, start.view_of(), mut places.view_of_mut(), across, h, colours, logs, effort, way).file }
+        if way.indexed { return attempt(if way.predict > 0 { 4 } else { effort.square }, start.view_of(), mut held, across, h, colours, logs, effort, way).file }
         return attempt(if way.predict > 0 { 4 } else { effort.square }, start.view_of(), mut held, w, h, none.view_of(), logs, effort, way).file
     }
     let (copies, shifted) = if level < 2 && colours.len() == 0 { repeating(held, n, w) } else { (false, false) }
@@ -1425,6 +1425,8 @@ priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, given: u32, brisk
         return attempt(4, start.view_of(), mut held, w, h, none.view_of(), logs, effort, Way { tile: 4, green: NEVER, predict: 1, mode: 1, indexed: false, small: true, last: true }).file
     }
     if !small && copies { return attempt(effort.square, start.view_of(), mut held, w, h, none.view_of(), logs, effort, Way { tile: 4, green: NEVER, predict: 0, mode: 0, indexed: false, small: true, last: true }).file }
+    let large = !small && level > 1
+    if large { small = true }
     if !small { return attempt(effort.square, start.view_of(), mut held, w, h, none.view_of(), logs, effort, Way { tile: 4, green: EITHER, predict: 2, mode: 0, indexed: false, small, last: true }).file }
     if level == 0 { return attempt(4, start.view_of(), mut held, w, h, none.view_of(), logs, effort, if copies { Way { tile: 4, green: NEVER, predict: 0, mode: 0, indexed: false, small: true, last: true } } else { guess_way(logs, held, w, h) }).file }
 
@@ -1503,8 +1505,19 @@ priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, given: u32, brisk
     }
     // Bands have fewer copies to offer than the whole picture, which only counts without predicting.
     if !thorough && colours.len() > 16 && chosen[0].predict > 0 && guess_places(logs, held, places.view_of(), w, h, colours, true).2 { chosen.push(Way { tile: 4, green: NEVER, predict: 0, mode: 0, indexed: true, small, last: true }) }
-    if chosen.len() == 1 { return try_way(chosen[0], true, t, start.view_of(), held, places.view_of(), colours, logs, effort).file }
-    smaller_of(chosen.view_of(), t, start.view_of(), held, places.view_of(), colours, logs, effort)
+    if large {
+        // Predicting only what looks like a photo, or everything with small squares, are both hard to judge by a part. Encoding all of the
+        // picture quickly tells which is best.
+        chosen.push(Way { tile: 4, green: EITHER, predict: 2, mode: 0, indexed: false, small: false, last: true })
+        chosen.push(Way { tile: 3, green: EITHER, predict: 1, mode: 0, indexed: false, small: true, last: true })
+        let fast = effort_of(1)
+        fast.again = 1
+        let sizes = Hands.tries_of(chosen, true, t, start.view_of(), held, places.view_of(), colours, logs, fast)
+        let k: u64 = 0
+        for i in 1..sizes.len() { if sizes[i].size < sizes[k].size { k = i } }
+        return try_way(chosen[k], true, t, start.view_of(), held, places.view_of(), colours, logs, effort).file
+    }
+    if chosen.len() == 1 { try_way(chosen[0], true, t, start.view_of(), held, places.view_of(), colours, logs, effort).file } else { smaller_of(chosen.view_of(), t, start.view_of(), held, places.view_of(), colours, logs, effort) }
 }
 
 /// The smallest file that some ways lead to.
@@ -1602,8 +1615,8 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
     let late = green == AFTER
     if green == BEFORE { subtract_green(mut held, n) }
 
-    // Small pictures gain from a colour cache of just the right size.
-    let fitted = way.small && way.last && !way.indexed && given.again > (if n <= 65536 { 0u64 } else { 1 })
+    // Pictures gain from a colour cache of just the right size.
+    let fitted = way.last && !way.indexed && given.again > 0
     let b = bits_new(n / 8 + 4096)
     for v in start { bits_put(mut b, v.to_u64(), 8) }
     if colours.len() > 0 { write_palette(mut b, colours) }
@@ -1701,7 +1714,7 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
     // A fitted cache doesn't depend on whether the search had one. In larger pictures the sample that
     // asked for a cache is hardly ever wrong.
     if !fitted && (slots == 0 || (n <= 16384 || given.again > 1) && drop_cache(logs, mut tokens[0..made])) { bits = 0 }
-    if way.small && way.last && given.again > 1 {
+    if way.last && given.again > 1 {
         // See which tile size suits the Huffman groups.
         let best: Vec<u8> = []
         for tile in 3..6u64 {

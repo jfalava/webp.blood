@@ -21,7 +21,7 @@ priv fn some_picture(w: u64, h: u64) -> Vec<u8> {
 test "lossy pictures come out the same on several cores" {
     for w in [250u64, 401] {
         let h: u64 = 303
-        let file = still(some_picture(w, h).view_of(), w, h, Options { quality: 60, effort: 1, exact: true })
+        let file = in_rows(some_picture(w, h).view_of(), w, h, Options { quality: 60.0, lossless: false, effort: 1, exact: true })
         // The picture is the only chunk.
         let data = file.view_of()[20..file.len()]
         let one = read_lossy(data, w, h) ?? []

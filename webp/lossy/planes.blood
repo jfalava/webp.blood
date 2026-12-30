@@ -1,0 +1,359 @@
+namespace webp
+
+// From RGBA to luma, U and V. A decoder only gets one U and V for every 2 x 2 pixels and interpolates them,
+// so thin lines and hard edges between colours come out too dark or too bright if every plane is made on its
+// own. Here U and V are corrected once by what interpolating them misses, and then every pixel's luma makes
+// up for the brightness that the colours it will get add or take away.
+
+/// Luma and chroma of a picture, padded to whole macroblocks.
+priv struct Planes { y: Vec<u8>, u: Vec<u8>, v: Vec<u8>, across: u64, down: u64 }
+
+@inline(always)
+priv fn all(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+
+@inline(always)
+priv fn at_most(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a < b, a, b) }
+
+@inline(always)
+priv fn at_least(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a > b, a, b) }
+
+/// Red, green and blue of eight pixels, as numbers from 0 to 255.
+@derive(Copy)
+priv struct Colours { r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8> }
+
+@inline(always)
+priv fn colours_of(p: simd<u32, 8>) -> Colours {
+    let low = std.simd.u32x8.splat(255)
+    Colours {
+        r: std.simd.u32x8.to_f32(p & low)
+        g: std.simd.u32x8.to_f32((p >> std.simd.u32x8.splat(8)) & low)
+        b: std.simd.u32x8.to_f32((p >> std.simd.u32x8.splat(16)) & low)
+    }
+}
+
+/// The even and the odd ones of the 16 pixels at `at`.
+@inline(always)
+@overflow(wrap)
+priv fn even_and_odd(px: [u8], at: u64) -> (simd<u32, 8>, simd<u32, 8>) {
+    let a = std.simd.u32x8.to_array(std.simd.u32x8.load(px, at))
+    let b = std.simd.u32x8.to_array(std.simd.u32x8.load(px, at + 32))
+    (std.simd.u32x8.from_array([a[0], a[2], a[4], a[6], b[0], b[2], b[4], b[6]]), std.simd.u32x8.from_array([a[1], a[3], a[5], a[7], b[1], b[3], b[5], b[7]]))
+}
+
+@inline(always)
+priv fn luma_of(c: Colours) -> simd<f32, 8> { c.r * all(16839.0 / 65536.0) + c.g * all(33059.0 / 65536.0) + c.b * all(6420.0 / 65536.0) + all(16.0) }
+
+/// How much a pixel counts for the colour of its square. Colour shows less where it's dark.
+@inline(always)
+priv fn tint_weight(luma: simd<f32, 8>) -> simd<f32, 8> { luma * all(1.0 / 219.0) + all(0.1 - 16.0 / 219.0) }
+
+/// Numbers around 0 for U and V, for each square in a row of them. `SIDE` more on both sides repeat the outermost.
+priv struct Tints { u: Vec<f32>, v: Vec<f32> }
+
+const SIDE: u64 = 8
+
+/// How many rows of squares are kept.
+const SQUARE_ROWS: u64 = 4
+
+/// What converting goes through. It takes pixels from the top down, two rows at a time, and gives luma and chroma
+/// for the two rows before the last two.
+priv struct Mixing {
+    /// How many squares lie side by side.
+    half: u64
+    /// The last rows of pixels, padded, and their luma, four numbers for each square with even and odd pixels apart.
+    pixels: Vec<u8>, luma: Vec<f32>
+    /// The averages of the last rows of squares, and what is sent instead.
+    plain: [Tints; 4], sent: [Tints; 4]
+    /// U and V a quarter of the way up to the row above, and down to the row below.
+    upper: Tints, lower: Tints
+}
+
+priv fn tints_new(half: u64) -> Tints { Tints { u: Vec.filled(half + 2 * SIDE, 0.0f32), v: Vec.filled(half + 2 * SIDE, 0.0f32) } }
+
+priv fn mixing_new(half: u64) -> Mixing {
+    Mixing {
+        half
+        pixels: Vec.filled(half * 16 * SQUARE_ROWS, 0u8), luma: Vec.filled(half * 4 * SQUARE_ROWS, 0.0f32)
+        plain: [tints_new(half), tints_new(half), tints_new(half), tints_new(half)]
+        sent: [tints_new(half), tints_new(half), tints_new(half), tints_new(half)]
+        upper: tints_new(half), lower: tints_new(half)
+    }
+}
+
+/// Keep a row of pixels as half `k` of row `j` of squares. The last pixel repeats beyond the picture's edge.
+@overflow(wrap)
+priv fn keep_pixels(mut m: Mixing, row: [u8], j: u64, k: u64) {
+    let stride = m.half * 8
+    let at = (j % SQUARE_ROWS * 2 + k) * stride
+    let to = m.pixels.view_of_mut()
+    let _ = std.slice.copy_bytes(mut to[at..at + row.len()], row)
+    let last = std.bytes.load_u32_le(row, row.len() - 4)
+    let x = row.len()
+    while x < stride { std.bytes.store_u32_le_slice(mut to, at + x, last); x += 4 }
+}
+
+@overflow(wrap)
+priv fn repeat_ends(mut t: Tints, half: u64) {
+    t.u[SIDE - 1] = t.u[SIDE]
+    t.v[SIDE - 1] = t.v[SIDE]
+    for i in SIDE + half..half + 2 * SIDE { t.u[i] = t.u[SIDE + half - 1]; t.v[i] = t.v[SIDE + half - 1] }
+}
+
+/// Work out luma and the average colours for row `j` of squares, whose pixels are there.
+@overflow(wrap)
+priv fn average_tints(mut m: Mixing, j: u64) {
+    let half = m.half
+    let slot = j % SQUARE_ROWS
+    let px = m.pixels.view_of()
+    let luma = m.luma.view_of_mut()
+    let base = slot * half * 4
+    let x: u64 = 0
+    while x < half {
+        let none = all(0.0)
+        let sum = Colours { r: none, g: none, b: none }
+        let count = none
+        for k in 0..2u64 {
+            let (p, q) = even_and_odd(px, ((slot * 2 + k) * half + x) * 8)
+            let two = [p, q]
+            for s in 0..2u64 {
+                let c = colours_of(two[s])
+                let y = luma_of(c)
+                std.simd.f32x8.store_slice(y, mut luma, base + (k * 2 + s) * half + x)
+                let by = tint_weight(y)
+                sum = Colours { r: sum.r + c.r * by, g: sum.g + c.g * by, b: sum.b + c.b * by }
+                count = count + by
+            }
+        }
+        let by = all(1.0 / 65536.0) / count
+        std.simd.f32x8.store_slice((sum.b * all(28800.0) - sum.r * all(9719.0) - sum.g * all(19081.0)) * by, mut m.plain[slot].u, SIDE + x)
+        std.simd.f32x8.store_slice((sum.r * all(28800.0) - sum.g * all(24116.0) - sum.b * all(4684.0)) * by, mut m.plain[slot].v, SIDE + x)
+        x += 8
+    }
+    repeat_ends(mut m.plain[slot], half)
+}
+
+/// Three quarters of `near` and one of `far`, times 4.
+@overflow(wrap)
+priv fn blend(near: Tints, far: Tints, mut to: Tints) {
+    let x: u64 = 0
+    while x < near.u.len() {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(near.u, x) * all(3.0) + std.simd.f32x8.load_slice(far.u, x), mut to.u, x)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(near.v, x) * all(3.0) + std.simd.f32x8.load_slice(far.v, x), mut to.v, x)
+        x += 8
+    }
+}
+
+/// What the even and the odd pixels of eight squares get, from a row that `blend` made.
+@inline(always)
+@overflow(wrap)
+priv fn interpolated(row: [f32], x: u64) -> [simd<f32, 8>; 2] {
+    let here = std.simd.f32x8.load_slice(row, SIDE + x) * all(3.0 / 16.0)
+    [here + std.simd.f32x8.load_slice(row, SIDE + x - 1) * all(1.0 / 16.0), here + std.simd.f32x8.load_slice(row, SIDE + x + 1) * all(1.0 / 16.0)]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn above_of(j: u64) -> u64 { (if j == 0 { 0u64 } else { j - 1 }) % SQUARE_ROWS }
+
+@inline(always)
+@overflow(wrap)
+priv fn below_of(j: u64, last: bool) -> u64 { (if last { j } else { j + 1 }) % SQUARE_ROWS }
+
+/// How much of what interpolating misses is added to U and V. More than all of it, as the squares around take some away again.
+const MAKE_UP: f32 = 1.5
+
+/// Decide on U and V for row `j` of squares, from the averages in it, above and below if there are any.
+@overflow(wrap)
+priv fn settle_tints(mut m: Mixing, j: u64, last: bool) {
+    let half = m.half
+    let slot = j % SQUARE_ROWS
+    blend(m.plain[slot], m.plain[above_of(j)], mut m.upper)
+    blend(m.plain[slot], m.plain[below_of(j, last)], mut m.lower)
+    let base = slot * half * 4
+    let x: u64 = 0
+    while x < half {
+        let count = all(0.0)
+        let u = all(0.0)
+        let v = all(0.0)
+        for k in 0..2u64 {
+            let us = interpolated(if k == 0 { m.upper.u.view_of() } else { m.lower.u.view_of() }, x)
+            let vs = interpolated(if k == 0 { m.upper.v.view_of() } else { m.lower.v.view_of() }, x)
+            for s in 0..2u64 {
+                let by = tint_weight(std.simd.f32x8.load_slice(m.luma, base + (k * 2 + s) * half + x))
+                count = count + by
+                u = u + us[s] * by
+                v = v + vs[s] * by
+            }
+        }
+        let by = all(MAKE_UP) / count
+        std.simd.f32x8.store_slice(as_sent(std.simd.f32x8.load_slice(m.plain[slot].u, SIDE + x) * all(1.0 + MAKE_UP) - u * by), mut m.sent[slot].u, SIDE + x)
+        std.simd.f32x8.store_slice(as_sent(std.simd.f32x8.load_slice(m.plain[slot].v, SIDE + x) * all(1.0 + MAKE_UP) - v * by), mut m.sent[slot].v, SIDE + x)
+        x += 8
+    }
+    repeat_ends(mut m.sent[slot], half)
+}
+
+/// Rounded to what fits in a byte around 128.
+@inline(always)
+priv fn as_sent(v: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.i32x8.to_f32(std.simd.f32x8.to_i32(at_most(at_least(v + all(128.5), all(0.0)), all(255.0)))) - all(128.0)
+}
+
+/// Shares of red, green and blue in brightness.
+const RED_LIGHT: f32 = 0.2126
+const GREEN_LIGHT: f32 = 0.7152
+const BLUE_LIGHT: f32 = 0.0722
+
+/// The luma that makes pixels as bright as `c`, with `y` as their own and the colours `u` and `v`. Light goes roughly
+/// with the square of the numbers in a picture. One step of Newton's method gets close enough.
+@inline(always)
+priv fn as_bright(c: Colours, y: simd<f32, 8>, u: simd<f32, 8>, v: simd<f32, 8>) -> simd<f32, 8> {
+    let none = all(0.0)
+    let most = all(255.0)
+    let grey = (y - all(16.0)) * all(1.164383)
+    let r = at_most(at_least(grey + v * all(1.596027), none), most)
+    let g = at_most(at_least(grey - u * all(0.391762) - v * all(0.812968), none), most)
+    let b = at_most(at_least(grey + u * all(2.017232), none), most)
+    let missing = (c.r * c.r - r * r) * all(RED_LIGHT) + (c.g * c.g - g * g) * all(GREEN_LIGHT) + (c.b * c.b - b * b) * all(BLUE_LIGHT)
+    let slope = (r * all(RED_LIGHT) + g * all(GREEN_LIGHT) + b * all(BLUE_LIGHT) + all(1.0)) * all(2.0 * 1.164383)
+    at_most(at_least(y + missing / slope, all(16.0)), all(235.0))
+}
+
+/// Write luma for row `j` of squares to `to`, two rows of `half` * 2 bytes.
+@overflow(wrap)
+priv fn finish_luma(mut m: Mixing, j: u64, last: bool, mut to: [u8]) {
+    let half = m.half
+    let slot = j % SQUARE_ROWS
+    blend(m.sent[slot], m.sent[above_of(j)], mut m.upper)
+    blend(m.sent[slot], m.sent[below_of(j, last)], mut m.lower)
+    let base = slot * half * 4
+    for k in 0..2u64 {
+        let ur = if k == 0 { m.upper.u.view_of() } else { m.lower.u.view_of() }
+        let vr = if k == 0 { m.upper.v.view_of() } else { m.lower.v.view_of() }
+        let x: u64 = 0
+        while x < half {
+            let us = interpolated(ur, x)
+            let vs = interpolated(vr, x)
+            let (p, q) = even_and_odd(m.pixels.view_of(), ((slot * 2 + k) * half + x) * 8)
+            let even = as_bright(colours_of(p), std.simd.f32x8.load_slice(m.luma, base + k * 2 * half + x), us[0], vs[0])
+            let odd = as_bright(colours_of(q), std.simd.f32x8.load_slice(m.luma, base + (k * 2 + 1) * half + x), us[1], vs[1])
+            let a = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(even + all(0.5)))
+            let b = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(odd + all(0.5)))
+            std.simd.u8x16.store(std.simd.u8x16.from_array([a[0].to_u8(), b[0].to_u8(), a[1].to_u8(), b[1].to_u8(), a[2].to_u8(), b[2].to_u8(), a[3].to_u8(), b[3].to_u8(),
+                a[4].to_u8(), b[4].to_u8(), a[5].to_u8(), b[5].to_u8(), a[6].to_u8(), b[6].to_u8(), a[7].to_u8(), b[7].to_u8()]), mut to, (k * half + x) * 2)
+            x += 8
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_tints(from: [f32], half: u64, mut to: [u8]) {
+    let x: u64 = 0
+    while x < half {
+        let a = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(std.simd.f32x8.load_slice(from, SIDE + x) + all(128.0)))
+        for i in 0..8u64 { to[x + i] = a[i].to_u8() }
+        x += 8
+    }
+}
+
+/// Row `j` of squares is there: work out what can be known now. `first` is where the picture starts or a part of it that
+/// is asked for with two more rows of squares above, and `rows` is where the picture ends. Everything goes to `to`, whose
+/// first row of squares is number `from`.
+@overflow(wrap)
+priv fn mix_row(mut m: Mixing, j: u64, first: u64, rows: u64, from: u64, mut to: Planes) {
+    average_tints(mut m, j)
+    if j > first { settle_tints(mut m, j - 1, false) }
+    if j > first + 1 { send_squares(mut m, j - 2, false, from, mut to) }
+    if j + 1 == rows {
+        settle_tints(mut m, j, true)
+        if j > first { send_squares(mut m, j - 1, false, from, mut to) }
+        send_squares(mut m, j, true, from, mut to)
+    }
+}
+
+@overflow(wrap)
+priv fn send_squares(mut m: Mixing, j: u64, last: bool, from: u64, mut to: Planes) {
+    let half = m.half
+    if j < from || (j - from + 1) * half > to.u.len() { return }
+    let k = j - from
+    put_tints(m.sent[j % SQUARE_ROWS].u.view_of(), half, mut to.u[k * half..(k + 1) * half])
+    put_tints(m.sent[j % SQUARE_ROWS].v.view_of(), half, mut to.v[k * half..(k + 1) * half])
+    finish_luma(mut m, j, last, mut to.y[k * half * 4..(k + 1) * half * 4])
+}
+
+priv fn planes_new(across: u64, down: u64) -> Planes {
+    let n = across * down * 64
+    Planes { y: Vec.filled(n * 4, 0u8), u: Vec.filled(n, 0u8), v: Vec.filled(n, 0u8), across, down }
+}
+
+/// The macroblock rows from `first` to `last` of an RGBA picture as VP8's planes. They are the same whichever rows are asked for together.
+@overflow(wrap)
+priv fn planes_of(rgba: [u8], w: u64, h: u64, first: u64, last: u64) -> Planes {
+    let across = (w + 15) >> 4
+    let rows = ((h + 15) >> 4) * 8
+    let from = first * 8
+    let out = planes_new(across, last - first)
+    let m = mixing_new(across * 8)
+    // What is sent for a row depends on the two above and below.
+    let start = if from < 2 { 0 } else { from - 2 }
+    for j in start..(if last * 8 + 2 < rows { last * 8 + 2 } else { rows }) {
+        for k in 0..2u64 {
+            let y = if j * 2 + k < h { j * 2 + k } else { h - 1 }
+            keep_pixels(mut m, rgba[y * w * 4..(y + 1) * w * 4], j, k)
+        }
+        mix_row(mut m, j, start, rows, from, mut out)
+    }
+    move out
+}
+
+/// What a lossy file needs of the pixels, taken in as they come. `alpha` is empty until there's a pixel that isn't opaque,
+/// and so is `hidden`, which tells the macroblocks that nobody sees.
+priv struct Intake { w: u64, h: u64, planes: Planes, mixing: Mixing, alpha: Vec<u8>, hidden: Vec<u8> }
+
+@overflow(wrap)
+priv fn intake_new(w: u64, h: u64) -> Intake {
+    let across = (w + 15) >> 4
+    Intake { w, h, planes: planes_new(across, (h + 15) >> 4), mixing: mixing_new(across * 8), alpha: [], hidden: [] }
+}
+
+/// Take in rows of RGBA pixels from row `first` on, which has to be a multiple of 16.
+@overflow(wrap)
+priv fn intake_add(mut t: Intake, rows: [u8], first: u64) {
+    let line = t.w * 4
+    let y = first
+    let at: u64 = 0
+    while at < rows.len() {
+        let end = if at + line * 16 < rows.len() { at + line * 16 } else { rows.len() }
+        let part = rows[at..end]
+        let clear = see_through(part)
+        if clear && t.hidden.len() == 0 {
+            t.alpha = Vec.with_capacity(t.w * t.h)
+            for _ in 0..t.w * y { t.alpha.push(255u8) }
+            t.hidden = Vec.filled(t.planes.across * t.planes.down, 0u8)
+        }
+        if t.hidden.len() > 0 { for i in 0..part.len() / 4 { t.alpha.push(part[i * 4 + 3]) } }
+        if clear {
+            let copy = part.to_vec()
+            let unseen = hide(mut copy.view_of_mut(), t.w, part.len() / line)
+            for i in 0..unseen.len() { t.hidden[y / 16 * t.planes.across + i] = unseen[i] }
+            mix_rows(mut t, copy, y)
+        } else { mix_rows(mut t, part, y) }
+        y += 16
+        at = end
+    }
+}
+
+/// Convert up to 16 rows, the first of a macroblock at `y`. The picture's last row repeats below it.
+@overflow(wrap)
+priv fn mix_rows(mut t: Intake, part: [u8], y: u64) {
+    let line = t.w * 4
+    let last = part.len() / line - 1
+    for j in 0..8u64 {
+        for k in 0..2u64 {
+            let r = if j * 2 + k < last { j * 2 + k } else { last }
+            keep_pixels(mut t.mixing, part[r * line..(r + 1) * line], y / 2 + j, k)
+        }
+        mix_row(mut t.mixing, y / 2 + j, 0, t.planes.down * 8, 0, mut t.planes)
+    }
+}

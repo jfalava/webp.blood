@@ -56,7 +56,7 @@ priv fn finish_all(w: u64, h: u64, look: Look, painted: std.sync.Channel<Strip>,
         move_across(strip.px, 2 * small, mut c.px.view_of_mut(), c.chroma - 32 + c.slot * small, small)
         std.mem.swap(mut c.smooth, mut strip.smooth)
         let _ = blank.try_send(move strip)
-        finish_rows(mut c, look, my, mut out)
+        finish_rows(mut c, look, my, 0, mut out.view_of_mut())
         next_slot(mut c)
     }
     out
@@ -73,7 +73,7 @@ priv fn move_across(from: [u8], at: u64, mut to: [u8], start: u64, count: u64) {
 @overflow(wrap)
 priv fn read_lossy_wide(data: [u8], w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Broken } {
     // The four wait for each other, so all of them have to run.
-    if w * h < 60000 || data.len() < 2500 || std.tasks.Tasks.width() < 2 || std.tasks.Tasks.carrier_limit() < 4 { return read_lossy(data, w, h)? }
+    if on_wasm() || w * h < 60000 || data.len() < 2500 || std.tasks.Tasks.width() < 2 || std.tasks.Tasks.carrier_limit() < 4 { return read_lossy(data, w, h)? }
     let probs = [0u8; 4096]
     let links = [0u64; 4096]
     let head = read_head(data, w, h, mut probs, mut links)?

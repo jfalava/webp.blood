@@ -1,7 +1,7 @@
 namespace webp
 
 /// The file isn't a WebP this can read. `at` is about where that showed.
-pub struct Broken { at: u64 }
+priv struct Broken { at: u64 }
 
 /// Reads bits, lowest first. `held` has at least `count` of them ready. Past the end it finds zeros and
 /// counts them.
@@ -1547,7 +1547,7 @@ priv fn undo_rows(jobs: std.sync.Channel<Vec<u8>>, changes: Vec<Change>, w: u64,
 priv fn read_lossless_wide(data: [u8], w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Broken } {
     let s = open_lossless(data, w, h)?
     let o = open_stream(mut s, data, w, h, true)?
-    if o.w != w || w * h < 100000 || h < 64 || std.tasks.Tasks.width() < 2 { return finish_stream(mut o, data, w, h)? }
+    if on_wasm() || o.w != w || w * h < 100000 || h < 64 || std.tasks.Tasks.width() < 2 { return finish_stream(mut o, data, w, h)? }
     let changes = std.mem.take(mut o.changes)
     let jobs = std.sync.Channel.new<Vec<u8>>(0)
     let (px, read) = scope {

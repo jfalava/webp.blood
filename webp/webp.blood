@@ -1,45 +1,90 @@
+/// The file format around the pictures, and what makes files.
 namespace webp
 
-/// Stands for lossless where a quality from 0 to 100 is expected.
-pub const LOSSLESS: u32 = 101
+@derive(Eq, Show, Copy)
+pub enum Error {
+    /// The pixels don't fit the size, or a side is 0 or longer than the format allows.
+    BadSize,
+    /// The quality isn't from 0 to 100, or the effort above 2.
+    BadOptions,
+}
 
-/// The effort between 0 and 1. Lossy pictures take it for 0.
-pub const HALF: u32 = 50
-
-/// How to encode a picture or a frame. `effort` is 0, `HALF`, 1 or 2: how hard to try. Lossless pictures
-/// at 0 get by with one look at every pixel, which is many times quicker than 1. `exact` keeps the colour of fully transparent pixels, which
-/// only lossless pictures can.
+/// How to encode a picture.
 @derive(Copy)
-pub struct Options { quality: u32, effort: u32, exact: bool }
-
-@overflow(wrap)
-priv fn put_chunk(mut out: std.bytes.Bytes, name: view str, data: [u8]) {
-    out.push_str(name)
-    out.push_u32_le(data.len().to_u32())
-    out.push_bytes(data)
-    if data.len() & 1 != 0 { out.push_byte(0u8) }
+pub struct Options {
+    /// From 0 to 100, on about the same scale as libwebp's. Lossless files don't depend on it.
+    quality: f32
+    lossless: bool
+    /// How hard to try, from 0 to 2. 1 is a good start: 2 takes much longer and saves little, more so for lossy pictures.
+    effort: u32
+    /// Whether lossless files keep the colors of fully transparent pixels.
+    exact: bool
 }
 
-/// Put chunks into a WebP file.
-@overflow(wrap)
-priv fn riff(chunks: [u8]) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(chunks.len() + 12)
-    out.push_str("RIFF")
-    out.push_u32_le((chunks.len() + 4).to_u32())
-    out.push_str("WEBP")
-    out.push_bytes(chunks)
-    std.bytes.Bytes.into_vec(move out)
+/// Good for most pictures.
+pub fn Options.usual() -> Options { Options { quality: 75.0, lossless: false, effort: 1, exact: false } }
+
+/// Encodes RGBA pixels, four bytes each, as a WebP file. `icc` is their color profile, or empty for sRGB. The file is the same
+/// however many threads there are.
+///
+/// Lossy pictures can have up to 16,383 pixels on a side, and lossless ones 16,384.
+pub fn encode(rgba: [u8], width: u32, height: u32, how: Options, icc: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let (w, h) = check(width, height, how)?
+    if rgba.len() != w * h * 4 { fail .BadSize }
+    let threads = std.tasks.Tasks.width()
+    if threads < 2 {
+        let e = RowEncoder.new(width, height, how, icc)?
+        e.add(rgba)?
+        return e.finish()?
+    }
+    file_of(picture_on(rgba, w, h, how, threads), w, h, icc)
 }
 
-/// The header for files with alpha beside a lossy picture, or with frames.
-@overflow(wrap)
-priv fn put_header(mut out: std.bytes.Bytes, w: u64, h: u64, flags: u32) {
-    out.push_str("VP8X")
-    out.push_u32_le(10)
-    out.push_u32_le(flags)
-    out.push_u24_le((w - 1).to_u32())
-    out.push_u24_le((h - 1).to_u32())
+priv fn check(width: u32, height: u32, how: Options) -> (u64, u64) fails { Error } {
+    if !(how.quality >= 0.0 && how.quality <= 100.0) || how.effort > 2 { fail .BadOptions }
+    let most = if how.lossless { MAX_SIDE } else { MAX_LOSSY_SIDE }
+    let (w, h) = (width.to_u64(), height.to_u64())
+    if w == 0 || h == 0 || w > most || h > most { fail .BadSize }
+    (w, h)
 }
+
+/// What the chunks of one picture hold: its bitstream, and its alpha if that's apart. `clear` tells whether there is any.
+priv struct Body { lossless: bool, clear: bool, alpha: Vec<u8>, data: Vec<u8> }
+
+/// One picture, by up to `threads` threads. Small ones don't use more than one.
+@overflow(wrap)
+priv fn picture_on(rgba: [u8], w: u64, h: u64, how: Options, threads: u64) -> Body needs { std.tasks.Tasks } {
+    let clear = see_through(rgba)
+    if how.lossless {
+        if threads < 2 || w * h < FEW_PIXELS || how.effort == 0 { return Body { lossless: true, clear, alpha: [], data: encode_exact(rgba, w, h, how.exact, how.effort) } }
+        return Body { lossless: true, clear, alpha: [], data: encode_on(rgba, w, h, how.exact, how.effort, threads) }
+    }
+    let n = threads_for(w, h, threads)
+    if n < 2 {
+        let intake = intake_new(w, h)
+        intake_add(mut intake, rgba, 0)
+        return lossy_of(move intake, how)
+    }
+    let alpha: Vec<u8> = []
+    if clear {
+        alpha = Vec.with_capacity(w * h)
+        for i in 0..w * h { alpha.push(rgba[i * 4 + 3]) }
+        alpha = pack_alpha(alpha, w, h, how.effort)
+    }
+    Body { lossless: false, clear, alpha: move alpha, data: encode_lossy_on(rgba, w, h, how.quality, how.effort, clear, n) }
+}
+
+/// A lossy picture whose pixels are all in.
+priv fn lossy_of(move intake: Intake, how: Options) -> Body {
+    let Intake { w, h, planes, mixing: _, alpha, hidden } = move intake
+    let clear = alpha.len() > 0
+    // Alpha goes first, as it takes the most memory and the planes can't be smaller.
+    if clear { alpha = pack_alpha(alpha, w, h, how.effort) }
+    Body { lossless: false, clear, alpha: move alpha, data: encode_planes(move planes, hidden, w, h, how.quality, how.effort) }
+}
+
+/// The same by one thread.
+priv fn picture(rgba: [u8], w: u64, h: u64, how: Options) -> Body { provide { std.tasks.Tasks.Deterministic } { picture_on(rgba, w, h, how, 1) } }
 
 @overflow(wrap)
 priv fn see_through(rgba: [u8]) -> bool {
@@ -55,235 +100,97 @@ priv fn see_through(rgba: [u8]) -> bool {
     false
 }
 
-/// The chunks of one picture: `VP8L`, or `VP8 ` with an `ALPH` in front if it has any transparency.
-@overflow(wrap)
-priv fn picture(rgba: [u8], w: u64, h: u64, how: Options) -> Vec<u8> {
-    if how.quality >= LOSSLESS && how.effort == 0 { return rapid(rgba, w, h, how.exact).view_of()[12..].to_vec() }
-    let out = std.bytes.Bytes.with_capacity(1024)
-    if how.quality >= LOSSLESS {
-        put_chunk(mut out, "VP8L", encode(rgba, w, h, how.exact, how.effort).view_of())
-        return std.bytes.Bytes.into_vec(move out)
+/// Encodes a picture that comes in bands of rows, so that its pixels never have to be in memory together unless the file is to
+/// be lossless. It runs on one thread. The file is the same as that of [[encode]].
+pub struct RowEncoder {
+    priv w: u64, priv h: u64, priv how: Options, priv icc: Vec<u8>
+    /// How many rows are here.
+    priv rows: u64
+    /// For lossless files, the pixels themselves.
+    priv whole: Vec<u8>
+    priv intake: Intake
+}
+
+pub fn RowEncoder.new(width: u32, height: u32, how: Options, icc: [u8]) -> RowEncoder fails { Error } {
+    let (w, h) = check(width, height, how)?
+    RowEncoder {
+        w, h, how, icc: icc.to_vec(), rows: 0
+        whole: if how.lossless { Vec.with_capacity(w * h * 4 + PAD) } else { [] }
+        intake: if how.lossless { intake_new(0, 0) } else { intake_new(w, h) }
     }
-    let holes = see_through(rgba)
-    if holes { put_alpha(mut out, rgba, w, h, how.effort) }
-    put_chunk(mut out, "VP8 ", encode_lossy(rgba, w, h, how.quality.to_f32(), if how.effort == HALF { 0 } else { how.effort }, holes).view_of())
+}
+
+/// Takes the next rows. Their number has to be a multiple of 16, except for the last ones.
+@overflow(wrap)
+pub fn RowEncoder.add(mut e: RowEncoder, rows: [u8]) fails { Error } {
+    let n = rows.len() / (e.w * 4)
+    if rows.len() != n * e.w * 4 || e.rows + n > e.h || n % 16 != 0 && e.rows + n != e.h { fail .BadSize }
+    if e.how.lossless { e.whole.push_bytes(rows) } else { intake_add(mut e.intake, rows, e.rows) }
+    e.rows += n
+}
+
+/// The file, once all rows are there.
+@overflow(wrap)
+pub fn RowEncoder.finish(move e: RowEncoder) -> Vec<u8> fails { Error } {
+    if e.rows != e.h { fail .BadSize }
+    if e.how.lossless {
+        let clear = see_through(e.whole.view_of())
+        for _ in 0..PAD { e.whole.push(0u8) }
+        let data = provide { Alone } { encode_over(mut e.whole.view_of_mut(), e.w, e.h, e.how.exact, e.how.effort) }
+        return file_of(Body { lossless: true, clear, alpha: [], data: move data }, e.w, e.h, e.icc)
+    }
+    let RowEncoder { w, h, how, icc, rows: _, whole: _, intake } = move e
+    file_of(lossy_of(move intake, how), w, h, icc)
+}
+
+priv fn padded(n: u64) -> u64 { n + (n & 1) }
+
+@overflow(wrap)
+priv fn put_chunk(mut out: std.bytes.Bytes, name: view str, data: [u8]) {
+    out.push_str(name)
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+    if data.len() & 1 != 0 { out.push_byte(0u8) }
+}
+
+/// How many bytes `put_body` adds.
+@overflow(wrap)
+priv fn size_of_body(b: Body) -> u64 { (if b.alpha.len() > 0 { 8 + padded(b.alpha.len()) } else { 0u64 }) + 8 + padded(b.data.len()) }
+
+priv fn put_body(mut out: std.bytes.Bytes, b: Body) {
+    if b.alpha.len() > 0 { put_chunk(mut out, "ALPH", b.alpha.view_of()) }
+    put_chunk(mut out, if b.lossless { "VP8L" } else { "VP8 " }, b.data.view_of())
+}
+
+/// The start of a file with chunks of `size` bytes in all.
+@overflow(wrap)
+priv fn file_new(size: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(size + 12)
+    out.push_str("RIFF")
+    out.push_u32_le((size + 4).to_u32())
+    out.push_str("WEBP")
+    move out
+}
+
+/// The header for files with more than one lossless or opaque lossy picture.
+@overflow(wrap)
+priv fn put_header(mut out: std.bytes.Bytes, w: u64, h: u64, flags: u32, icc: [u8]) {
+    out.push_str("VP8X")
+    out.push_u32_le(10)
+    out.push_u32_le(flags | (if icc.len() > 0 { 0x20u32 } else { 0 }))
+    out.push_u24_le((w - 1).to_u32())
+    out.push_u24_le((h - 1).to_u32())
+    if icc.len() > 0 { put_chunk(mut out, "ICCP", icc) }
+}
+
+@overflow(wrap)
+priv fn size_of_header(icc: [u8]) -> u64 { 18 + (if icc.len() > 0 { 8 + padded(icc.len()) } else { 0u64 }) }
+
+@overflow(wrap)
+priv fn file_of(b: Body, w: u64, h: u64, icc: [u8]) -> Vec<u8> {
+    let extended = icc.len() > 0 || b.alpha.len() > 0
+    let out = file_new(size_of_body(b) + (if extended { size_of_header(icc) } else { 0u64 }))
+    if extended { put_header(mut out, w, h, if b.clear { 0x10 } else { 0 }, icc) }
+    put_body(mut out, b)
     std.bytes.Bytes.into_vec(move out)
-}
-
-/// Store alpha as the green of a lossless picture without its 5-byte header.
-@overflow(wrap)
-priv fn put_alpha(mut out: std.bytes.Bytes, rgba: [u8], w: u64, h: u64, effort: u32) {
-    let alpha: Vec<u8> = Vec.filled(w * h * 4, 0u8)
-    for i in 0..w * h { alpha[i * 4 + 1] = rgba[i * 4 + 3]; alpha[i * 4 + 3] = 255u8 }
-    let stream = encode(alpha.view_of(), w, h, true, if effort == 0 { HALF } else { effort })
-    let kept = std.bytes.Bytes.with_capacity(stream.len())
-    kept.push_byte(1u8)
-    kept.push_bytes(stream.view_of()[5..stream.len()])
-    put_chunk(mut out, "ALPH", kept.view_of())
-}
-
-/// The largest side a picture may have.
-pub fn largest(how: Options) -> u64 { if how.quality >= LOSSLESS { MAX_SIDE } else { MAX_LOSSY_SIDE } }
-
-/// Encode RGBA pixels as a WebP file.
-@overflow(wrap)
-pub fn still(rgba: [u8], w: u64, h: u64, how: Options) -> Vec<u8>
-    requires w > 0 && h > 0 && w <= largest(how) && h <= largest(how) && rgba.len() == w * h * 4 {
-    if how.quality >= LOSSLESS && how.effort == 0 { return rapid(rgba, w, h, how.exact) }
-    file_of(picture(rgba, w, h, how).view_of(), w, h)
-}
-
-/// The same file made by up to `threads` threads. Small pictures and lossless ones at effort 0
-/// don't use more than one.
-pub fn still_on(rgba: [u8], w: u64, h: u64, how: Options, threads: u64) -> Vec<u8> needs { std.tasks.Tasks }
-    requires w > 0 && h > 0 && w <= largest(how) && h <= largest(how) && rgba.len() == w * h * 4 {
-    if threads < 2 { return still(rgba, w, h, how) }
-    let out = std.bytes.Bytes.with_capacity(1024)
-    if how.quality >= LOSSLESS {
-        if w * h < FEW_PIXELS || how.effort == 0 { return still(rgba, w, h, how) }
-        put_chunk(mut out, "VP8L", encode_on(rgba, w, h, how.exact, how.effort, threads).view_of())
-        return riff(out.view_of())
-    }
-    let holes = see_through(rgba)
-    if holes { put_alpha(mut out, rgba, w, h, how.effort) }
-    put_chunk(mut out, "VP8 ", encode_lossy_on(rgba, w, h, how.quality.to_f32(), if how.effort == HALF { 0 } else { how.effort }, holes, threads).view_of())
-    file_of(out.view_of(), w, h)
-}
-
-@overflow(wrap)
-priv fn file_of(made: [u8], w: u64, h: u64) -> Vec<u8> {
-    // Only lossy pictures with transparency start with their alpha.
-    if made[0] != 65u8 { return riff(made) }
-    let out = std.bytes.Bytes.with_capacity(made.len() + 18)
-    put_header(mut out, w, h, 0x10)
-    out.push_bytes(made)
-    riff(out.view_of())
-}
-
-/// How large the middle of each third of a picture gets.
-@overflow(wrap)
-priv fn probe(rgba: [u8], w: u64, h: u64) -> u64 {
-    let rows = PROBE / 3 / w + 8
-    if rows * 4 > h { return encode(rgba, w, h, false, HALF).len() }
-    let some: Vec<u8> = Vec.with_capacity(rows * 3 * w * 4)
-    for k in 0..3u64 {
-        let top = (h - rows) * (k * 2 + 1) / 6
-        some.push_bytes(rgba[top * w * 4..(top + rows) * w * 4])
-    }
-    encode(some.view_of(), w, rows * 3, false, HALF).len()
-}
-
-/// Pixels to compare two versions of a frame by.
-const PROBE: u64 = 12000
-
-/// Clear the pixels of `part`, which sits at `left` and `top`, that are the same as before.
-@overflow(wrap)
-priv fn leave_out(before: [u8], now: [u8], w: u64, left: u64, top: u64, fw: u64, fh: u64, mut part: Vec<u8>) -> bool {
-    let to = part.view_of_mut()
-    let next = std.simd.u8x16.from_array([1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12])
-    let second = std.simd.u8x16.from_array([2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13])
-    let kept = false
-    for y in 0..fh {
-        let from = ((top + y) * w + left) * 4
-        let x: u64 = 0
-        while x + 4 <= fw {
-            let v = load(now, from + x * 4)
-            let d = v ^ load(before, from + x * 4)
-            d |= std.simd.u8x16.swizzle(d, next)
-            d |= std.simd.u8x16.swizzle(d, second)
-            let same = d == splat(0u8)
-            if same.bitmask() != 0 {
-                kept = true
-                std.simd.u8x16.store(std.simd.u8x16.select(same, splat(0u8), v), mut to, (y * fw + x) * 4)
-            }
-            x += 4
-        }
-        while x < fw {
-            let i = from + x * 4
-            if std.bytes.load_u32_le(before, i) == std.bytes.load_u32_le(now, i) {
-                kept = true
-                for c in 0..4u64 { to[(y * fw + x) * 4 + c] = 0u8 }
-            }
-            x += 1
-        }
-    }
-    kept
-}
-
-/// An `ANMF` chunk that turns the picture `before` into `now` and shows it for `ms` milliseconds.
-/// Without `before` it holds the whole picture. Empty if both are the same.
-@overflow(wrap)
-pub fn frame(before: [u8], now: [u8], w: u64, h: u64, ms: u32, how: Options) -> Vec<u8>
-    requires w > 0 && h > 0 && w <= largest(how) && h <= largest(how) && now.len() == w * h * 4 && (before.len() == 0 || before.len() == now.len()) {
-    let left: u64 = 0
-    let top: u64 = 0
-    let right = w
-    let bottom = h
-    let first = before.len() == 0
-    // Pixels can only be left alone by blending, which needs all the others to be opaque.
-    let blend = !first
-    if !first {
-        left = w
-        top = h
-        right = 0
-        bottom = 0
-        for y in 0..h {
-            let from = y * w * 4
-            if before[from..from + w * 4] == now[from..from + w * 4] { continue }
-            let x: u64 = 0
-            while x < w {
-                let i = from + x * 4
-                if x + 4 <= w {
-                    let v = load(now, i)
-                    let same = v == load(before, i)
-                    let m = same.bitmask()
-                    if m == 0xffff { x += 4; continue }
-                    // Between the edges only see-through pixels are news.
-                    if x >= left && x + 4 <= right && ((v == splat(255u8)).bitmask() & 0x8888) == 0x8888 { x += 4; continue }
-                }
-                x += 1
-                if std.bytes.load_u32_le(before, i) == std.bytes.load_u32_le(now, i) { continue }
-                let x = x - 1
-                if x < left { left = x }
-                if x >= right { right = x + 1 }
-                if now[i + 3] != 255u8 { blend = false }
-            }
-            if top == h { top = y }
-            bottom = y + 1
-        }
-        if right == 0 { return [] }
-        // Frames can only start at even places.
-        left &= 0xfffffffffffffffe
-        top &= 0xfffffffffffffffe
-    }
-    let fw = right - left
-    let fh = bottom - top
-    let part: Vec<u8> = Vec.with_capacity(fw * fh * 4)
-    for y in top..bottom { part.push_bytes(now[(y * w + left) * 4..(y * w + right) * 4]) }
-    let lossless = how.quality >= LOSSLESS
-    if blend {
-        // Leaving pixels alone breaks up patterns, which can cost more than it saves. Parts of the frame
-        // tell which is better.
-        let complete = if lossless && how.effort > 0 && how.effort != HALF { part.clone() } else { [] }
-        // Lossy frames leave whole macroblocks alone, lossless ones single pixels.
-        let size: u64 = if lossless { 1 } else { 16 }
-        let across = (fw + size - 1) / size
-        let moved: Vec<u8> = Vec.filled(across, 0u8)
-        let kept = false
-        // Half transparent pixels that are sent again would mix with themselves.
-        let mixed = false
-        for row in 0..(if lossless { 0 } else { (fh + size - 1) / size }) {
-            let end = if (row + 1) * size > fh { fh } else { (row + 1) * size }
-            for x in 0..across { moved[x] = 0u8 }
-            for y in row * size..end { for x in 0..fw {
-                let i = ((top + y) * w + left + x) * 4
-                if std.bytes.load_u32_le(before, i) != std.bytes.load_u32_le(now, i) { moved[x / size] = 1u8 }
-            } }
-            for y in row * size..end { for x in 0..fw {
-                if moved[x / size] != 0u8 {
-                    let a = now[((top + y) * w + left + x) * 4 + 3]
-                    if a != 0u8 && a != 255u8 { mixed = true }
-                    continue
-                }
-                kept = true
-                for c in 0..4u64 { part[(y * fw + x) * 4 + c] = 0u8 }
-            } }
-        }
-        if mixed {
-            kept = false
-            part.clear()
-            for y in top..bottom { part.push_bytes(now[(y * w + left) * 4..(y * w + right) * 4]) }
-        }
-        if lossless { kept = leave_out(before, now, w, left, top, fw, fh, mut part) }
-        blend = kept
-        if lossless && how.effort > 0 && how.effort != HALF && kept {
-            if probe(complete.view_of(), fw, fh) <= probe(part.view_of(), fw, fh) { part = move complete; blend = false }
-        }
-    }
-    let made = picture(part.view_of(), fw, fh, Options { quality: how.quality, effort: how.effort, exact: !blend && how.exact })
-    let data = std.bytes.Bytes.with_capacity(made.len() + 16)
-    data.push_u24_le((left / 2).to_u32())
-    data.push_u24_le((top / 2).to_u32())
-    data.push_u24_le((fw - 1).to_u32())
-    data.push_u24_le((fh - 1).to_u32())
-    data.push_u24_le(ms & 0xffffff)
-    data.push_byte(if blend { 0u8 } else { 2u8 })
-    data.push_bytes(made.view_of())
-    let out = std.bytes.Bytes.with_capacity(data.len() + 8)
-    put_chunk(mut out, "ANMF", data.view_of())
-    std.bytes.Bytes.into_vec(move out)
-}
-
-/// Put the chunks made by `frame` into an animated WebP file that plays `loops` times, or forever if
-/// that is 0.
-@overflow(wrap)
-pub fn animation(frames: [u8], w: u64, h: u64, loops: u32) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(frames.len() + 32)
-    put_header(mut out, w, h, 0x12)
-    out.push_str("ANIM")
-    out.push_u32_le(6)
-    out.push_u32_le(0)
-    out.push_u16_le((loops & 0xffff).to_u16())
-    out.push_bytes(frames)
-    riff(out.view_of())
 }

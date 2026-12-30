@@ -82,12 +82,16 @@ priv fn rows_on(f: Frame, bands: [Band], hidden: [u8], n: u64) -> Vec<Sent> need
     move out
 }
 
-/// Like `encode_lossy`, and with the same result, but by up to `most` threads if the picture is large.
-pub fn encode_lossy_on(rgba: [u8], w: u64, h: u64, quality: f32, effort: u32, holes: bool, most: u64) -> Vec<u8> needs { std.tasks.Tasks }
-    requires w > 0 && h > 0 && w <= MAX_LOSSY_SIDE && h <= MAX_LOSSY_SIDE && rgba.len() == w * h * 4 {
+/// How many threads to code a lossy picture with, of up to `most`. Small ones aren't worth more than one.
+@overflow(wrap)
+priv fn threads_for(w: u64, h: u64, most: u64) -> u64 {
     let down = (h + 15) / 16
     let n = if most > MOST_THREADS { MOST_THREADS } else { most }
-    if n < 2 || down < n || (w + 15) / 16 * down < FEW_BLOCKS { return encode_lossy(rgba, w, h, quality, effort, holes) }
+    if n < 2 || down < n || (w + 15) / 16 * down < FEW_BLOCKS { 1 } else { n }
+}
+
+/// Like `encode_planes`, and with the same result, but from RGBA pixels and by `n` threads. `holes` tells whether any aren't opaque.
+priv fn encode_lossy_on(rgba: [u8], w: u64, h: u64, quality: f32, effort: u32, holes: bool, n: u64) -> Vec<u8> needs { std.tasks.Tasks } {
     let seen = seen_of(rgba, w, h, holes)
     let hidden = seen.hidden.view_of()
     let made = logs_new()
@@ -97,9 +101,9 @@ pub fn encode_lossy_on(rgba: [u8], w: u64, h: u64, quality: f32, effort: u32, ho
     let bands = made_.view_of()
     for simple in 0..3u32 {
         let f = frame_new(bands, hidden, logs, w, h, quality, effort, simple)
-        let c = frame_coded(f, rows_on(f, bands, hidden, n).view_of())
+        let c = frame_coded(f, rows_on(f, bands, hidden, n))
         let bodies: Vec<Vec<u8>> = []
-        if c.lists.len() == 1 { bodies = code_all(c) } else {
+        if c.ways == 1 { bodies = code_all(c) } else {
             let k = if n > 4 { 4u64 } else { n }
             let shares = std.tasks.run_workers(k, |i: u64| -> Vec<Vec<u8>> { code_share(c, i, k) })
             for p in 0..4u64 { bodies.push(shares[p % k][p / k].view_of().to_vec()) }

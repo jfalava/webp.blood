@@ -66,3 +66,8 @@ priv fn bits_finish(move b: Bits) -> Vec<u8> {
     out.truncate(b.at)
     move out
 }
+
+/// Whether this is WebAssembly, which has one thread and no instructions for products of 128 bits. The compiler knows, so
+/// what's behind it is left out elsewhere.
+@inline(always)
+priv fn on_wasm() -> bool { match std.os.target() { .Wasm => true, _ => false } }
