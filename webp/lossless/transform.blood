@@ -685,9 +685,22 @@ priv fn settle_modes(tb: u64, px: [u8], w: u64, h: u64, likely: [u8], late: bool
         let beside = if t % tw > 0 { modes[i - 1] } else { 0u8 }
         let above = if i >= tw { modes[i - tw] } else if t >= tw { likely[(t - tw) * TOLD] } else { 0u8 }
         let least: u32 = 0xffffffff
+        // The likely ones, and a few common predictors that the rough cost may have left out.
+        let tried = [0u8; 10]
+        let many: u64 = 0
         for k in 0..LIKELY {
-            let mode = likely[t * TOLD + k]
-            if mode == 0u8 { break }
+            let m = likely[t * TOLD + k]
+            if m == 0u8 { break }
+            tried[many] = m
+            many += 1
+        }
+        for m in [2u8, 5u8, 10u8, 11u8, 12u8] {
+            let have = false
+            for k in 0..many { if tried[k] == m { have = true } }
+            if !have { tried[many] = m; many += 1 }
+        }
+        for k in 0..many {
+            let mode = tried[k]
             let sum = (if mode == beside { 0u32 } else { NEW_MODE }) + (if mode == above { 0u32 } else { NEW_MODE })
             for y in a.y0..a.y1 {
                 tile_row(mode, late, px, w, a, y, mut line)

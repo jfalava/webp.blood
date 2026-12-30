@@ -20,8 +20,8 @@ priv struct Effort {
     first: u64, depth: u64
     /// Copies of this length aren't searched for longer ones.
     good: u64
-    /// Look for copies in photos too.
-    hard: bool
+    /// Look for copies in the tiles that are predicted, at effort 1 and 2.
+    search: bool
     /// Extra splits of the whole picture, each priced by the one before.
     again: u64
     /// Do the first split of flat pictures quickly.
@@ -43,9 +43,9 @@ priv struct Effort {
 
 /// 0 is quick, 1 is the everyday setting and 2 makes the smallest files.
 priv fn effort_of(level: u32) -> Effort {
-    if level == 0 { return Effort { first: 1, depth: 2, good: 32, hard: false, again: 0, brisk: false, calm: 2, rows: 8, groups: 16, tile: 5, rounds: 2, quick: 2, photo_tile: 6, photo_again: 0, small: 300000, square: 5 } }
-    if level == 1 { return Effort { first: 3, depth: 32, good: 200, hard: false, again: 2, brisk: true, calm: 4, rows: 1, groups: 32, tile: 4, rounds: 4, quick: 2, photo_tile: 4, photo_again: 0, small: 1048576, square: 4 } }
-    Effort { first: 3, depth: 100, good: 200, hard: false, again: 3, brisk: false, calm: 4, rows: 1, groups: 32, tile: 5, rounds: 4, quick: 2, photo_tile: 4, photo_again: 2, small: 524288, square: 4 }
+    if level == 0 { return Effort { first: 1, depth: 2, good: 32, search: false, again: 0, brisk: false, calm: 2, rows: 8, groups: 16, tile: 5, rounds: 2, quick: 2, photo_tile: 6, photo_again: 0, small: 300000, square: 5 } }
+    if level == 1 { return Effort { first: 3, depth: 100, good: 200, search: true, again: 2, brisk: true, calm: 4, rows: 1, groups: 32, tile: 4, rounds: 4, quick: 2, photo_tile: 4, photo_again: 0, small: 1048576, square: 4 } }
+    Effort { first: 3, depth: 100, good: 200, search: true, again: 3, brisk: false, calm: 4, rows: 1, groups: 32, tile: 5, rounds: 4, quick: 2, photo_tile: 4, photo_again: 2, small: 524288, square: 4 }
 }
 
 @derive(Copy)
@@ -1449,7 +1449,29 @@ priv fn encode_at(move own: Vec<u8>, w: u64, h: u64, exact: bool, level: u32, br
     if !small && copies { return attempt(effort.square, start.view_of(), move own, w, h, none.view_of(), logs, effort, Way { tile: 4, green: NEVER, predict: 0, mode: 0, indexed: false, small: true, last: true }).file }
     let large = !small && level > 1
     if large { small = true }
-    if !small { return attempt(effort.square, start.view_of(), move own, w, h, none.view_of(), logs, effort, Way { tile: 4, green: EITHER, predict: 2, mode: 0, indexed: false, small, last: true }).file }
+    if !small && level == 0 { return attempt(effort.square, start.view_of(), move own, w, h, none.view_of(), logs, effort, Way { tile: 4, green: EITHER, predict: 2, mode: 0, indexed: false, small, last: true }).file }
+    if !small {
+        // 16x16 or 32x32 tiles for predictors and mixes, judged on three bands of the picture.
+        let ways = [
+            Way { tile: 4, green: EITHER, predict: 2, mode: 0, indexed: false, small: false, last: true },
+            Way { tile: 5, green: EITHER, predict: 2, mode: 0, indexed: false, small: false, last: true },
+        ]
+        let quick = effort_of(0)
+        quick.calm = effort.calm
+        quick.rows = 2
+        quick.depth = 2
+        quick.groups = 1
+        let side: u64 = if w <= 256 { 32 } else { 16 }
+        let tall = (TRIAL / 4 / 3 / w + side) / side * side
+        let bands: u64 = if tall * 4 <= h { 3 } else { 1 }
+        let rows = if bands == 3 { tall } else { h }
+        let t = Trial { w, h, across, rows, bands }
+        let sizes = Hands.tries_of(ways, false, t, start.view_of(), held, places.view_of(), colours, logs, quick)
+        // Larger tiles only when they are clearly better.
+        let k: u64 = if sizes[1].size * 1005 < sizes[0].size * 1000 { 1u64 } else { 0u64 }
+        let way = ways[k]
+        return attempt(way.tile, start.view_of(), move own, w, h, none.view_of(), logs, effort, way).file
+    }
     if level == 0 {
         let way = if copies { Way { tile: 4, green: NEVER, predict: 0, mode: 0, indexed: false, small: true, last: true } } else { guess_way(logs, held, w, h) }
         return attempt(4, start.view_of(), move own, w, h, none.view_of(), logs, effort, way).file
@@ -1534,6 +1556,7 @@ priv fn encode_at(move own: Vec<u8>, w: u64, h: u64, exact: bool, level: u32, br
         // Predicting only what looks like a photo, or everything with small squares, are both hard to judge by a part. Encoding all of the
         // picture quickly tells which is best.
         chosen.push(Way { tile: 4, green: EITHER, predict: 2, mode: 0, indexed: false, small: false, last: true })
+        chosen.push(Way { tile: 5, green: EITHER, predict: 2, mode: 0, indexed: false, small: false, last: true })
         chosen.push(Way { tile: 3, green: EITHER, predict: 1, mode: 0, indexed: false, small: true, last: true })
         let fast = effort_of(1)
         fast.again = 1
@@ -1627,6 +1650,8 @@ priv fn attempt(tb: u64, start: [u8], move own: Vec<u8>, w: u64, h: u64, colours
     let effort = given
     let held = own.view_of_mut()
     if way.indexed && given.again == 1 { effort.depth = 8 }
+    // Places in a palette share few symbols, so fewer Huffman groups pay.
+    if way.indexed && effort.groups > 8 { effort.groups = 8 }
     let side: u64 = 1 << tb
     let tw = (w + side - 1) >> tb
     let tiles = tw * ((h + side - 1) >> tb)
@@ -1729,13 +1754,13 @@ priv fn attempt(tb: u64, start: [u8], move own: Vec<u8>, w: u64, h: u64, colours
             guess_prices(logs, held, w, h, mut price)
             tokens_grow_to(mut list, 0, n, n)
             let tokens = list.view_of_mut()
-            sample_prices(tb, logs, held, w, h, 6, 16, effort.hard, modes.view_of(), mut price, mut room[0..slots], mut tokens)
+            sample_prices(tb, logs, held, w, h, 6, 16, false, modes.view_of(), mut price, mut room[0..slots], mut tokens)
             made = if given.again == 0 && way.small && way.last { quick_split(held, n, w, price, mut room[0..slots], mut tokens) }
-                else { matches(tb, held, n, w, price, near, 256, modes.view_of(), false, effort.hard || way.small, mut room[0..slots], mut tokens) }
+            else { matches(tb, held, n, w, price, near, 256, modes.view_of(), false, effort.search || way.small, mut room[0..slots], mut tokens) }
             effort.tile = effort.photo_tile
             for _ in 0..effort.photo_again {
                 tile_prices(tb, logs, tokens[0..made * EACH + SPARE_BYTES], w, h, mut price)
-                made = matches(tb, held, n, w, price, effort.depth, 256, modes.view_of(), false, effort.hard, mut room[0..slots], mut tokens)
+                made = matches(tb, held, n, w, price, effort.depth, 256, modes.view_of(), false, effort.search, mut room[0..slots], mut tokens)
             }
         }
         if fitted { let tokens = list.view_of_mut(); bits = fit_cache(logs, own, mut tokens[0..made * EACH + SPARE_BYTES]) }
