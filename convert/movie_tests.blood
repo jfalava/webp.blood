@@ -1,0 +1,174 @@
+namespace webp.convert
+
+priv fn png_start(width: u32, height: u32) -> Vec<u8> {
+    let out = b"\x89PNG\r\n\x1a\n".to_vec()
+    let start: Vec<u8> = []
+    push_u32(width, mut start)
+    push_u32(height, mut start)
+    start.append_copy([8u8, 6, 0, 0, 0])
+    add_chunk(b"IHDR", start, mut out)
+    out
+}
+
+/// Picture `n` of a square that moves over stripes, which are clear if asked.
+priv fn square_at(n: u64, clear: bool) -> Vec<u8> {
+    let px: Vec<u8> = []
+    for i in 0..40u64 * 30 {
+        let (x, y) = (i % 40, i / 40)
+        let inside = x >= n * 8 && x < n * 8 + 6 && y > 10 && y < 20
+        px.append_copy(if inside { [250u8, 40, 10, 255] } else { [(x / 5 * 20).to_u8(), 80, 90, if clear { 0 } else { 255 }] })
+    }
+    px
+}
+
+/// Four of those as a PNG file that plays three times. The third takes 7 seconds, and others 40 ms.
+priv fn moving_square(clear: bool) -> Vec<u8> {
+    let file = png_start(40, 30)
+    add_chunk(b"acTL", b"\0\0\0\x04\0\0\0\x03", mut file)
+    let place: u32 = 0
+    for n in 0..4u64 {
+        let about: Vec<u8> = []
+        push_u32(place, mut about)
+        push_u32(40, mut about)
+        push_u32(30, mut about)
+        about.append_copy([0u8, 0, 0, 0, 0, 0, 0, 0])
+        push_u32((if n == 2 { 7000u32 } else { 40 }) << 16 | 1000, mut about)
+        about.append_copy([0u8, 0])
+        add_chunk(b"fcTL", about, mut file)
+        place += 1
+        let raw: Vec<u8> = []
+        let px = square_at(n, clear)
+        for y in 0..30u64 {
+            raw.push(0)
+            raw.push_bytes(px[y * 160..(y + 1) * 160])
+        }
+        let body: Vec<u8> = []
+        if n > 0 {
+            push_u32(place, mut body)
+            place += 1
+        }
+        body.append_copy(std.compress.deflate.deflate_zlib(raw))
+        add_chunk(if n == 0 { b"IDAT" } else { b"fdAT" }, body, mut file)
+    }
+    add_chunk(b"IEND", b"", mut file)
+    file
+}
+
+priv const EXACTLY: webp.Options = webp.Options { quality: 0.0, lossless: true, effort: 1, exact: true }
+
+test "animated PNG files stay the same as WebP" {
+    provide { std.tasks.PoolTasks } {
+        for clear in [false, true] {
+            let all = webp.frames(convert(moving_square(clear), 0, EXACTLY, 1_000_000)?, 1200)?
+            assert all.count() == 4 && all.loops == 3
+            for n in 0..4u64 {
+                let .Some(shown) = all.next()? else { fail image.Error.Malformed }
+                assert shown.milliseconds == (if n == 2 { 7000 } else { 40 })
+                assert shown.rgba == square_at(n, clear)
+            }
+        }
+    }
+}
+
+test "a picture is the same after WebP and PNG" {
+    provide { std.tasks.PoolTasks } {
+        let picture = square_at(1, false)
+        let made = webp.encode(picture, 40, 30, EXACTLY, b"a color profile")?
+        let png = to_png(made, 1200)?
+        assert profile(png) == b"a color profile"
+        assert convert(png, 0, EXACTLY, 1200)? == made
+        // Half the size, and too large.
+        let small = webp.decode(convert(png, 20, EXACTLY, 1200)?, 300)?
+        assert small.width == 20 && small.height == 15
+        let refused = try { convert(png, 0, EXACTLY, 1199)?; false } catch {
+            image.Error.PixelLimit { .. } => true,
+            image.Error.Malformed | image.Error.Unsupported => false,
+            webp.Error.BadSize | webp.Error.BadOptions => false,
+        }
+        assert refused
+    }
+}
+
+test "GIF frames go where they belong" {
+    provide { std.tasks.PoolTasks } {
+        // A picture of 3 by 1: red, then a blue pixel in the middle that goes away, then one on the right that
+        // sticks out. The first takes no time, which browsers don't believe.
+        let file = b"GIF89a\x03\0\x01\0\x80\0\0\xff\0\0\0\0\xff".to_vec()
+        file.append_copy(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x02\0\0")
+        file.append_copy(b"\x2c\0\0\0\0\x03\0\x01\0\0\x02\x02\x84\x0b\0")
+        file.append_copy(b"\x21\xf9\x04\x08\x05\0\0\0\x2c\x01\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0")
+        file.append_copy(b"\x21\xf9\x04\x04\x06\0\0\0\x2c\x02\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0\x3b")
+        let all = webp.frames(convert(file, 0, EXACTLY, 1_000_000)?, 3)?
+        assert all.loops == 3
+        let (red, blue, none): ([u8; 4], [u8; 4], [u8; 4]) = ([255, 0, 0, 255], [0, 0, 255, 255], [0, 0, 0, 0])
+        for (colors, time) in [([red, red, red], 100u32), ([red, blue, red], 50), ([red, none, blue], 60)] {
+            let .Some(shown) = all.next()? else { fail image.Error.Malformed }
+            assert shown.milliseconds == time
+            for i in 0..12u64 { assert shown.rgba[i] == colors[i / 4][i % 4] }
+        }
+        assert all.next()? is .None
+        // What is whole of a file that ends too early.
+        assert webp.frames(convert(file[..file.len() - 9], 0, EXACTLY, 1_000_000)?, 3)?.count() == 2
+    }
+}
+
+test "damaged animations fail instead of trapping" {
+    provide { std.tasks.PoolTasks } {
+        let good = moving_square(true)
+        let seed: u64 = 88_172_645_463_325_252
+        for round in 0..1500u64 {
+            seed ^= seed << 13
+            seed ^= seed >> 7
+            seed ^= seed << 17
+            let file = good.clone()
+            // Most often in what comes before the pixels of the first frame.
+            file[33 + (seed >> 20) % (if round % 4 == 0 { file.len() - 33 } else { 70 })] ^= 1u8 << (seed % 8).to_u8()
+            if round % 9 == 0 { file.truncate((seed >> 9) % file.len()) }
+            let _ = try { movie(file, 100_000)? is .Some(_) } catch {
+                image.Error.Malformed | image.Error.Unsupported => false,
+                image.Error.PixelLimit { .. } => false,
+            }
+        }
+    }
+}
+
+test "all frames of a PNG file share one list of colors" {
+    // Two frames of 1 by 1, after a list with so many bytes of colors and one of how opaque they are.
+    for (colors, clear, fits) in [(768u64, 256u64, true), (771, 256, false), (768, 257, false)] {
+        let file = png_start(1, 1)
+        add_chunk(b"acTL", b"\0\0\0\x02\0\0\0\0", mut file)
+        add_chunk(b"PLTE", Vec.filled<u8>(colors, 7), mut file)
+        add_chunk(b"tRNS", Vec.filled<u8>(clear, 7), mut file)
+        for n in 0..2u64 {
+            add_chunk(b"fcTL", [0u8, 0, 0, n.to_u8(), 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 10, 0, 0], mut file)
+        }
+        add_chunk(b"IEND", b"", mut file)
+        let found = try { movie(file, 100)? is .Some(_) } catch {
+            image.Error.Malformed => false,
+            image.Error.Unsupported | image.Error.PixelLimit { .. } => { fail image.Error.Unsupported }
+        }
+        assert found == fits
+    }
+}
+
+test "a small file can't have many large frames" {
+    // Frames in a picture of 4000 by 4000, as large or of 1 by 1, which end before their pixels.
+    let (large, tiny) = (b"\xa0\x0f\xa0\x0f", b"\x01\0\x01\0")
+    for (count, size, most, fits) in [
+        (4u64, large, 1u64 << 32, true), (5, large, 1 << 32, false), (4, large, 60_000_000, false), (3, large, 60_000_000, true),
+        (2, tiny, 16_000_000, true), (2, tiny, 15_999_999, false),
+    ] {
+        let file = b"GIF89a\xa0\x0f\xa0\x0f\0\0\0".to_vec()
+        for _ in 0..count {
+            file.append_copy(b"\x2c\0\0\0\0")
+            file.append_copy(size.to_vec())
+            file.append_copy(b"\0\x02\0")
+        }
+        file.push(0x3b)
+        let found = try { movie(file, most)? is .Some(_) } catch {
+            image.Error.Malformed | image.Error.Unsupported => { fail image.Error.Malformed }
+            image.Error.PixelLimit { .. } => false,
+        }
+        assert found == fits
+    }
+}

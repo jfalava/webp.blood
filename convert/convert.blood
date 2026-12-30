@@ -1,0 +1,48 @@
+namespace webp.convert
+
+/// Re-encodes a JPEG, PNG, GIF, BMP, QOI or PPM file as WebP. EXIF orientation is applied, an RGB color profile is kept, and
+/// the image shrinks to fit `max_side` (0 keeps its size). Animated GIF and PNG files stay animated. WebP files work too, and
+/// of animated ones the first picture.
+///
+/// `max_pixels` is how many pixels the image can have before it shrinks, or all frames of an animation together.
+/// One image can never have more than 67 million, and an animation only 256 more for each byte of its file.
+pub fn convert(file: [u8], max_side: u32, how: webp.Options, max_pixels: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { image.Error, webp.Error } {
+    if movie(file, max_pixels)? is .Some(m) { return convert_movie(file, m, max_side, how)? }
+    let most = std.num.min(max_pixels, image.MAX_RASTER_PIXELS)
+    let picture = if starts(file, 0, b"RIFF") {
+        let webp.Picture { rgba, width, height, icc: _ } = try { webp.decode(file, most)? } catch {
+            webp.DecodeError.Malformed => fail image.Error.Malformed,
+            webp.DecodeError.TooLarge => {
+                let info = webp.probe(file) ?? fail image.Error.Malformed
+                fail image.Error.PixelLimit { w: info.width, h: info.height }
+            },
+        }
+        image.Image { w: width, h: height, pixels: rgba }
+    } else { image.decode(file, image.Caps { max_pixels: most })? }
+    let long = std.num.max(picture.w, picture.h)
+    if max_side != 0 && long > max_side {
+        picture = image.resample(picture, fit(picture.w, max_side, long), fit(picture.h, max_side, long), .Lanczos)?
+    }
+    let out = upright(move picture, orientation(file))
+    webp.encode(out.pixels, out.w, out.h, how, profile(file))?
+}
+
+/// `side * to / from`, rounded, at least 1.
+priv fn fit(side: u32, to: u32, from: u32) -> u32 {
+    let scaled = (side.to_u64() * to.to_u64() + from.to_u64() / 2) / from.to_u64()
+    std.num.max(scaled, 1).to_u32()
+}
+
+/// Turns a WebP file, or the first picture of an animation, into a PNG file with the same color profile.
+pub fn to_png(file: [u8], max_pixels: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { webp.DecodeError, image.Error } {
+    let webp.Picture { rgba, width, height, icc } = webp.decode(file, std.num.min(max_pixels, image.MAX_RASTER_PIXELS))?
+    let png = image.png_encode(image.Image { w: width, h: height, pixels: rgba })?
+    if icc.len() == 0 { return png }
+    // Profiles go after the first chunk.
+    let out = png[..33].to_vec()
+    let body = b"profile\0\0".to_vec()
+    body.append_copy(std.compress.deflate.deflate_zlib(icc))
+    add_chunk(b"iCCP", body, mut out)
+    out.push_bytes(png[33..])
+    out
+}

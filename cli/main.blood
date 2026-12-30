@@ -1,0 +1,63 @@
+namespace bwp
+
+priv const USAGE: str = "usage: bwp INPUT OUTPUT.webp [QUALITY 0-100, default 75, or lossless] [MAX_SIDE, default 0: keep size]\n       bwp INPUT.webp OUTPUT.png\n       bwp INPUT.webp, which tells what is in it"
+
+/// How many pixels all frames of an animation can have together.
+priv const MOST_PIXELS: u64 = 1 << 32
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let a = std.os.args()
+    if a.len() < 1 || a.len() > 4 { return complain(USAGE, 2) }
+    try {
+        let file = std.sys.Fs.read(a[0])?
+        if a.len() == 1 {
+            std.sys.Stdio.write_out(describe(a[0], file)?)?
+            return 0
+        }
+        if ends_like(a[1], ".png") {
+            if a.len() > 2 { return complain(USAGE, 2) }
+            std.sys.Fs.write(a[1], provide { std.tasks.PoolTasks } { webp.convert.to_png(file, MOST_PIXELS)? })?
+            return 0
+        }
+        let how = webp.Options.usual()
+        if a.len() > 2 && a[2] == "lossless" {
+            how.lossless = true
+        } else if a.len() > 2 { how.quality = std.num.parse_f64(a[2])?.to_f32() }
+        let max_side = if a.len() > 3 { std.num.parse_u64(a[3])? } else { 0 }
+        if max_side > 16_384 { return complain(USAGE, 2) }
+        std.sys.Fs.write(a[1], provide { std.tasks.PoolTasks } { webp.convert.convert(file, max_side.to_u32(), how, MOST_PIXELS)? })?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => complain("bwp: can't read or write $path", 1),
+        std.Malformed { .. } => complain(USAGE, 2),
+        std.Overflow { .. } => complain(USAGE, 2),
+        webp.Error.BadSize => complain("bwp: WebP pictures can't have more than 16,383 pixels on a side. Pass a MAX_SIDE to shrink it", 1),
+        webp.Error.BadOptions => complain(USAGE, 2),
+        webp.DecodeError.Malformed => complain("bwp: ${a[0]} is damaged, or isn't a WebP file", 1),
+        webp.DecodeError.TooLarge => complain("bwp: ${a[0]} has too many pixels", 1),
+        image.Error.Malformed | image.Error.Unsupported => complain("bwp: can't decode ${a[0]}", 1),
+        image.Error.PixelLimit { .. } => complain("bwp: ${a[0]} has too many pixels, or too many for so small a file", 1),
+    }
+}
+
+/// A line with what a WebP file says about itself.
+priv fn describe(name: str, file: [u8]) -> str fails { webp.DecodeError } {
+    let all = webp.frames(file, MOST_PIXELS)?
+    let colors = if all.icc.len() == 0 { "sRGB" } else { "a color profile of ${all.icc.len()} bytes" }
+    let frames = if webp.probe(file)?.animated { ", ${all.count()} frames" } else { "" }
+    "$name: ${all.width}x${all.height}, $colors$frames\n"
+}
+
+/// Whether a name ends with `ending`, which is in small letters, also if the name has capitals there.
+priv fn ends_like(name: str, ending: str) -> bool {
+    if name.len() < ending.len() { return false }
+    for i in 0..ending.len() {
+        if name.byte(name.len() - ending.len() + i) | 0x20 != ending.byte(i) { return false }
+    }
+    true
+}
+
+priv fn complain(message: str, status: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    status
+}

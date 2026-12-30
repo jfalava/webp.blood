@@ -1,0 +1,53 @@
+/// EXIF orientation: reading it, and applying it to pixels.
+namespace webp.convert
+
+priv const ORIENTATION_TAG: u32 = 0x0112
+priv const SHORT: u32 = 3
+
+/// The EXIF orientation of a file, 1 to 8. It is 1, for upright, when the file has none or its
+/// EXIF data is damaged.
+priv fn orientation(file: [u8]) -> u32 { tiff_orientation(block(file, 0xe1, b"Exif\x00\x00", b"eXIf", b"EXIF")) }
+
+/// Looks the tag up in the first directory of EXIF data, which is a TIFF file, sometimes prefixed.
+priv fn tiff_orientation(exif: [u8]) -> u32 {
+    let tiff = if starts(exif, 0, b"Exif\x00\x00") { exif[6..] } else { exif }
+    let big = starts(tiff, 0, b"MM\x00\x2a")
+    if !big && !starts(tiff, 0, b"II\x2a\x00") { return 1 }
+    if tiff.len() < 8 { return 1 }
+    let directory = number(tiff, 4, 4, big).to_u64()
+    if directory + 2 > tiff.len() { return 1 }
+    for i in 0..number(tiff, directory, 2, big).to_u64() {
+        let entry = directory + 2 + i * 12
+        if entry + 12 > tiff.len() { break }
+        if number(tiff, entry, 2, big) == ORIENTATION_TAG {
+            let value = number(tiff, entry + 8, 2, big)
+            return if number(tiff, entry + 2, 2, big) == SHORT && value >= 1 && value <= 8 { value } else { 1 }
+        }
+    }
+    1
+}
+
+/// Turns or mirrors a picture as `orientation` says to show it.
+priv fn upright(move src: image.Image, orientation: u32) -> image.Image {
+    if orientation < 2 { return src }
+    let (w, h) = (src.w.to_u64(), src.h.to_u64())
+    // From 5 on, rows become columns.
+    let (across, down) = if orientation >= 5 { (h, w) } else { (w, h) }
+    let pixels = Vec.with_capacity<u8>(src.pixels.len())
+    for y in 0..down {
+        for x in 0..across {
+            let (from_x, from_y) = match orientation {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (y, h - 1 - x),
+                7 => (w - 1 - y, h - 1 - x),
+                _ => (w - 1 - y, x),
+            }
+            let at = (from_y * w + from_x) * 4
+            pixels.push_bytes(src.pixels[at..at + 4])
+        }
+    }
+    image.Image { w: across.to_u32(), h: down.to_u32(), pixels }
+}
