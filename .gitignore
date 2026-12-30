@@ -1,7 +1,7 @@
 /out/
 /node_modules/
 *.wasm
-/wasm/convert.d.mts
+/wasm/*.d.mts
 /wasm/NOTICE
 /wasm/LICENSE
 /.amp/in/

@@ -1,0 +1,43 @@
+{
+  "name": "@jfalava/webp",
+  "version": "0.1.0",
+  "description": "WebP encoder and decoder in WebAssembly, written in Blood",
+  "keywords": [
+    "webp",
+    "image",
+    "encoder",
+    "decoder",
+    "wasm",
+    "jsquash"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jfalava/webp.blood.git",
+    "directory": "wasm"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./webp.d.mts",
+      "default": "./webp.mjs"
+    },
+    "./jsquash": {
+      "types": "./jsquash.d.mts",
+      "default": "./jsquash.mjs"
+    },
+    "./webp.wasm": "./webp.wasm"
+  },
+  "files": [
+    "webp.mjs",
+    "webp.d.mts",
+    "jsquash.mjs",
+    "jsquash.d.mts",
+    "webp.wasm",
+    "NOTICE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}
