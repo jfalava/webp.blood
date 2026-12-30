@@ -1299,7 +1299,7 @@ priv fn half_way(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { (a & b) + (
 @inline(always)
 @overflow(wrap)
 priv fn apart_of(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u32, 4> {
-    std.simd.u8x16.udot(std.simd.u32x4.splat(0), std.simd.u8x16.sat_sub(a, b) | std.simd.u8x16.sat_sub(b, a), std.simd.u8x16.splat(1u8))
+    with_bytes(std.simd.u32x4.splat(0), minus_u8(a, b) | minus_u8(b, a))
 }
 
 /// One pixel in each of four rows of `w`, every one `back` pixels before the one above.
@@ -1321,11 +1321,11 @@ priv fn guess_of(mode: u32, left: simd<u8, 16>, above: simd<u8, 16>, corner: sim
         let near = apart_of(above, corner) < apart_of(left, corner)
         return lane_bytes(std.simd.u32x4.select(near, pixels_of(left), pixels_of(above)))
     }
-    if mode == 12 { return std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(left, std.simd.u8x16.sat_sub(above, corner)), std.simd.u8x16.sat_sub(corner, above)) }
+    if mode == 12 { return minus_u8(std.simd.u8x16.sat_add(left, minus_u8(above, corner)), minus_u8(corner, above)) }
     // Halves are rounded towards zero.
     let one = std.simd.u8x16.splat(1u8)
     let m = half_way(left, above)
-    std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(m, std.simd.u8x16.sat_sub(m, corner) >> one), std.simd.u8x16.sat_sub(corner, m) >> one)
+    minus_u8(std.simd.u8x16.sat_add(m, minus_u8(m, corner) >> one), minus_u8(corner, m) >> one)
 }
 
 /// The other way around from `four_of`.
@@ -1547,7 +1547,7 @@ priv fn undo_rows(jobs: std.sync.Channel<Vec<u8>>, changes: Vec<Change>, w: u64,
 priv fn read_lossless_wide(data: [u8], w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Broken } {
     let s = open_lossless(data, w, h)?
     let o = open_stream(mut s, data, w, h, true)?
-    if on_wasm() || o.w != w || w * h < 100000 || h < 64 || std.tasks.Tasks.width() < 2 { return finish_stream(mut o, data, w, h)? }
+    if ON_WASM || o.w != w || w * h < 100000 || h < 64 || std.tasks.Tasks.width() < 2 { return finish_stream(mut o, data, w, h)? }
     let changes = std.mem.take(mut o.changes)
     let jobs = std.sync.Channel.new<Vec<u8>>(0)
     let (px, read) = scope {

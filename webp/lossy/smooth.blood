@@ -96,8 +96,8 @@ priv fn smooth(mut e: [simd<u8, 16>; 8], limit: u8, inner: u8, busy: u8, kind: u
     let b1 = centred(e[5])
     let calm = if kind == 0 { all8(0i8) } else { within(rough, busy) }
     let lively = calm ^ all8(0i8 - 1i8)
-    let across = std.simd.i8x16.sat_sub(b0, a0)
-    let sharp = std.simd.i8x16.sat_sub(a1, b1)
+    let across = minus_i8(b0, a0)
+    let sharp = minus_i8(a1, b1)
     // Edges inside a macroblock only look further out where much is going on.
     if kind == 1 { sharp = sharp & lively }
     let a = std.simd.i8x16.sat_add(std.simd.i8x16.sat_add(std.simd.i8x16.sat_add(sharp, across), across), across) & on
@@ -106,11 +106,11 @@ priv fn smooth(mut e: [simd<u8, 16>; 8], limit: u8, inner: u8, busy: u8, kind: u
     let near = std.simd.i8x16.sat_add(small, three) >> three
     let next = std.simd.i8x16.sat_add(small, all8(4i8)) >> three
     let p = std.simd.i8x16.sat_add(a0, near)
-    let q = std.simd.i8x16.sat_sub(b0, next)
+    let q = minus_i8(b0, next)
     if kind == 1 {
         let half = ((next + all8(1i8)) >> all8(1i8)) & calm
         e[2] = to_pixels(std.simd.i8x16.sat_add(a1, half))
-        e[5] = to_pixels(std.simd.i8x16.sat_sub(b1, half))
+        e[5] = to_pixels(minus_i8(b1, half))
     } else if kind == 2 {
         // 9, 18 and 27 parts of 128, rounded.
         let w = std.simd.i16x16.widen_i8(a & calm)
@@ -119,11 +119,11 @@ priv fn smooth(mut e: [simd<u8, 16>; 8], limit: u8, inner: u8, busy: u8, kind: u
         let c2 = c3 + nine
         let c1 = c2 + nine
         p = std.simd.i8x16.sat_add(p, part_of(c1))
-        q = std.simd.i8x16.sat_sub(q, part_of(c1))
+        q = minus_i8(q, part_of(c1))
         e[2] = to_pixels(std.simd.i8x16.sat_add(a1, part_of(c2)))
-        e[5] = to_pixels(std.simd.i8x16.sat_sub(b1, part_of(c2)))
+        e[5] = to_pixels(minus_i8(b1, part_of(c2)))
         e[1] = to_pixels(std.simd.i8x16.sat_add(centred(e[1]), part_of(c3)))
-        e[6] = to_pixels(std.simd.i8x16.sat_sub(centred(e[6]), part_of(c3)))
+        e[6] = to_pixels(minus_i8(centred(e[6]), part_of(c3)))
     }
     e[3] = to_pixels(p)
     e[4] = to_pixels(q)

@@ -69,5 +69,4 @@ priv fn bits_finish(move b: Bits) -> Vec<u8> {
 
 /// Whether this is WebAssembly, which has one thread and no instructions for products of 128 bits. The compiler knows, so
 /// what's behind it is left out elsewhere.
-@inline(always)
-priv fn on_wasm() -> bool { match std.os.target() { .Wasm => true, _ => false } }
+priv const ON_WASM: bool = match std.os.target() { .Wasm => true, _ => false }

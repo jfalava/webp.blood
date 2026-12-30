@@ -141,14 +141,30 @@ priv fn gains(size: simd<i16, 16>, made: simd<i16, 16>, step: simd<i16, 16>, w: 
     let most = all(TREASURE)
     let a = at_most(floats(m.a) * floats(d.a) * w.a, most)
     let b = at_most(floats(m.b) * floats(d.b) * w.b, most)
-    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(a), mut out, 0)
-    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(b), mut out, 8)
-    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(a + floats(s.a) * floats(e.a) * w.a), mut more, 0)
-    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(b + floats(s.b) * floats(e.b) * w.b), mut more, 8)
+    std.simd.i32x8.store_slice(numbers_of(a), mut out, 0)
+    std.simd.i32x8.store_slice(numbers_of(b), mut out, 8)
+    std.simd.i32x8.store_slice(numbers_of(a + floats(s.a) * floats(e.a) * w.a), mut more, 0)
+    std.simd.i32x8.store_slice(numbers_of(b + floats(s.b) * floats(e.b) * w.b), mut more, 8)
+}
+
+/// The whole parts of numbers whose size is at most 2^30. As in `floor_of`, WebAssembly gets them by adding to 2^23, but in two parts,
+/// as more than 23 bits don't fit there: multiples of 4096, and what is left, which may be below 0.
+@inline(always)
+@overflow(wrap)
+priv fn numbers_of(v: simd<f32, 8>) -> simd<i32, 8> {
+    if !ON_WASM { return std.simd.f32x8.to_i32(v) }
+    let size = at_least(v, all(0.0) - v)
+    let high = size * all(1.0 / 4096.0) + all(8388608.0)
+    let left = size - (high - all(8388608.0)) * all(4096.0)
+    let low = left + all(12582912.0)
+    let over = std.simd.i32x8.select(low - all(12582912.0) > left, std.simd.i32x8.splat(0x4b400001), std.simd.i32x8.splat(0x4b400000))
+    let made = ((bits_of(high) - std.simd.i32x8.splat(0x4b000000)) << std.simd.i32x8.splat(12)) + (bits_of(low) - over)
+    let sign = bits_of(v) >> std.simd.i32x8.splat(31)
+    (made ^ sign) - sign
 }
 
 @inline(always)
-priv fn floats(v: simd<i16, 8>) -> simd<f32, 8> { std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(v)) }
+priv fn floats(v: simd<i16, 8>) -> simd<f32, 8> { std.simd.i32x8.to_f32(widened(v)) }
 
 /// More than any score.
 const DEAR: i32 = 1 << 30

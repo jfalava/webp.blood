@@ -17,6 +17,24 @@ priv fn at_most(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32
 @inline(always)
 priv fn at_least(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a > b, a, b) }
 
+/// The whole parts of numbers from 0 to 2^22. The usual conversion goes lane by lane for WebAssembly. There the numbers are added
+/// to 2^23 instead, which leaves no bits for fractions, and 1 is taken off again where that rounded up.
+@inline(always)
+@overflow(wrap)
+priv fn floor_of(v: simd<f32, 8>) -> simd<i32, 8> {
+    if !ON_WASM { return std.simd.f32x8.to_i32(v) }
+    let far = all(8388608.0)
+    let sum = v + far
+    bits_of(sum) - std.simd.i32x8.select(sum - far > v, std.simd.i32x8.splat(0x4b000001), std.simd.i32x8.splat(0x4b000000))
+}
+
+@inline(always)
+priv fn bits_of(v: simd<f32, 8>) -> simd<i32, 8> {
+    let b = [0u8; 32]
+    std.simd.f32x8.store(v, mut b, 0)
+    std.simd.i32x8.load(b, 0)
+}
+
 /// Red, green and blue of eight pixels, as numbers from 0 to 255.
 @derive(Copy)
 priv struct Colours { r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8> }
@@ -25,10 +43,20 @@ priv struct Colours { r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8> }
 priv fn colours_of(p: simd<u32, 8>) -> Colours {
     let low = std.simd.u32x8.splat(255)
     Colours {
-        r: std.simd.u32x8.to_f32(p & low)
-        g: std.simd.u32x8.to_f32((p >> std.simd.u32x8.splat(8)) & low)
-        b: std.simd.u32x8.to_f32((p >> std.simd.u32x8.splat(16)) & low)
+        r: float_of(p & low)
+        g: float_of((p >> std.simd.u32x8.splat(8)) & low)
+        b: float_of((p >> std.simd.u32x8.splat(16)) & low)
     }
+}
+
+/// Whole numbers below 2^23 as floats. The usual conversion takes about eight instructions once WebAssembly runs on x86. There
+/// they become the last bits of 2^23 instead, which is taken off again.
+@inline(always)
+priv fn float_of(v: simd<u32, 8>) -> simd<f32, 8> {
+    if !ON_WASM { return std.simd.u32x8.to_f32(v) }
+    let b = [0u8; 32]
+    std.simd.u32x8.store(v | std.simd.u32x8.splat(0x4b000000u32), mut b, 0)
+    std.simd.f32x8.load(b, 0) - all(8388608.0)
 }
 
 /// The even and the odd ones of the 16 pixels at `at`.
@@ -196,7 +224,7 @@ priv fn settle_tints(mut m: Mixing, j: u64, last: bool) {
 /// Rounded to what fits in a byte around 128.
 @inline(always)
 priv fn as_sent(v: simd<f32, 8>) -> simd<f32, 8> {
-    std.simd.i32x8.to_f32(std.simd.f32x8.to_i32(at_most(at_least(v + all(128.5), all(0.0)), all(255.0)))) - all(128.0)
+    std.simd.i32x8.to_f32(floor_of(at_most(at_least(v + all(128.5), all(0.0)), all(255.0)))) - all(128.0)
 }
 
 /// Shares of red, green and blue in brightness.
@@ -237,8 +265,8 @@ priv fn finish_luma(mut m: Mixing, j: u64, last: bool, mut to: [u8]) {
             let (p, q) = even_and_odd(m.pixels.view_of(), ((slot * 2 + k) * half + x) * 8)
             let even = as_bright(colours_of(p), std.simd.f32x8.load_slice(m.luma, base + k * 2 * half + x), us[0], vs[0])
             let odd = as_bright(colours_of(q), std.simd.f32x8.load_slice(m.luma, base + (k * 2 + 1) * half + x), us[1], vs[1])
-            let a = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(even + all(0.5)))
-            let b = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(odd + all(0.5)))
+            let a = std.simd.i32x8.to_array(floor_of(even + all(0.5)))
+            let b = std.simd.i32x8.to_array(floor_of(odd + all(0.5)))
             std.simd.u8x16.store(std.simd.u8x16.from_array([a[0].to_u8(), b[0].to_u8(), a[1].to_u8(), b[1].to_u8(), a[2].to_u8(), b[2].to_u8(), a[3].to_u8(), b[3].to_u8(),
                 a[4].to_u8(), b[4].to_u8(), a[5].to_u8(), b[5].to_u8(), a[6].to_u8(), b[6].to_u8(), a[7].to_u8(), b[7].to_u8()]), mut to, (k * half + x) * 2)
             x += 8
@@ -251,7 +279,7 @@ priv fn finish_luma(mut m: Mixing, j: u64, last: bool, mut to: [u8]) {
 priv fn put_tints(from: [f32], half: u64, mut to: [u8]) {
     let x: u64 = 0
     while x < half {
-        let a = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(std.simd.f32x8.load_slice(from, SIDE + x) + all(128.0)))
+        let a = std.simd.i32x8.to_array(floor_of(std.simd.f32x8.load_slice(from, SIDE + x) + all(128.0)))
         for i in 0..8u64 { to[x + i] = a[i].to_u8() }
         x += 8
     }

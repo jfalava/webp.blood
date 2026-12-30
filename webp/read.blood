@@ -284,7 +284,7 @@ pub fn Frames.next(mut all: Frames) -> Option<Shown> needs { std.tasks.Tasks } f
     if all.index == 0 { all.canvas = Vec.filled(w * all.height.to_u64() * 4, 0u8) }
     if all.ready.len() == 0 {
         let left = all.parts.len() - all.index
-        if on_wasm() || left < 2 || std.tasks.Tasks.width() < 2 {
+        if ON_WASM || left < 2 || std.tasks.Tasks.width() < 2 {
             let f = all.parts[all.index]
             all.ready.push(try { read_picture_wide(all.file.view_of()[f.at..f.end], f.w, f.h)? } catch { Broken { .. } => fail .Malformed })
         } else {
@@ -312,7 +312,7 @@ priv fn read_picture_wide(data: [u8], w: u64, h: u64) -> Vec<u8> needs { std.tas
     let c = chunks_of(data)?
     if c.lossless { return read_lossless_wide(data[c.at..c.end], w, h)? }
     if c.alpha_end == 0 { return read_lossy_wide(data[c.at..c.end], w, h)? }
-    if on_wasm() || w * h < 100000 { return read_picture(data, w, h)? }
+    if ON_WASM || w * h < 100000 { return read_picture(data, w, h)? }
     // Alpha is a picture of its own.
     let (alpha, read) = scope {
         let task = fork { try read_alpha(data[c.alpha..c.alpha_end], w, h) }

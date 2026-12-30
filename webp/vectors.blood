@@ -1,6 +1,39 @@
 namespace webp
 
-// Rearranging bytes in vectors. Written out lane by lane, each of these is a single instruction.
+// Subtraction that stops at the ends of the range. For WebAssembly the compiler takes about eight instructions for it, but only one
+// for addition, and `~(~a + b)` is the same as `a - b`, at the ends too.
+
+@inline(always)
+priv fn minus_u8(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    if ON_WASM { return ~std.simd.u8x16.sat_add(~a, b) }
+    std.simd.u8x16.sat_sub(a, b)
+}
+
+@inline(always)
+priv fn minus_i8(a: simd<i8, 16>, b: simd<i8, 16>) -> simd<i8, 16> {
+    if ON_WASM { return ~std.simd.i8x16.sat_add(~a, b) }
+    std.simd.i8x16.sat_sub(a, b)
+}
+
+@inline(always)
+priv fn minus_i16(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> {
+    if ON_WASM { return ~std.simd.i16x8.sat_add(~a, b) }
+    std.simd.i16x8.sat_sub(a, b)
+}
+
+/// `sum` plus the four bytes in the same place of `v`. For WebAssembly the compiler would take the bytes apart for `udot`.
+@inline(always)
+@overflow(wrap)
+priv fn with_bytes(sum: simd<u32, 4>, v: simd<u8, 16>) -> simd<u32, 4> {
+    if !ON_WASM { return std.simd.u8x16.udot(sum, v, splat(1u8)) }
+    let low = std.simd.u32x4.splat(0xff00ffu32)
+    let all = std.simd.u32x4.load(std.simd.u8x16.to_array(v), 0)
+    let two = (all & low) + ((all >> std.simd.u32x4.splat(8u32)) & low)
+    sum + (two & std.simd.u32x4.splat(0xffffu32)) + (two >> std.simd.u32x4.splat(16u32))
+}
+
+// Rearranging bytes in vectors. Written out lane by lane, each of these is a single instruction. Only `zip_high` and `odd1` would be
+// 16 in WebAssembly, so they are made from others, which the compiler merges into one.
 
 /// The first halves of `a` and `b`, taking turns byte by byte.
 @inline(always)
@@ -13,9 +46,7 @@ priv fn zip_low(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
 /// The same for the second halves.
 @inline(always)
 priv fn zip_high(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
-    let x = std.simd.u8x16.to_array(a)
-    let y = std.simd.u8x16.to_array(b)
-    std.simd.u8x16.from_array([x[8], y[8], x[9], y[9], x[10], y[10], x[11], y[11], x[12], y[12], x[13], y[13], x[14], y[14], x[15], y[15]])
+    zip_low(std.simd.u8x16.alignr(a, a, 8), std.simd.u8x16.alignr(b, b, 8))
 }
 
 /// Taking turns every two bytes.
@@ -73,9 +104,7 @@ priv fn even1(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
 
 @inline(always)
 priv fn odd1(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
-    let x = std.simd.u8x16.to_array(a)
-    let y = std.simd.u8x16.to_array(b)
-    std.simd.u8x16.from_array([x[1], y[1], x[3], y[3], x[5], y[5], x[7], y[7], x[9], y[9], x[11], y[11], x[13], y[13], x[15], y[15]])
+    even1(std.simd.u8x16.alignr(a, a, 1), std.simd.u8x16.alignr(b, b, 1))
 }
 
 /// The same with pairs of bytes.

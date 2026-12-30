@@ -140,10 +140,49 @@ priv fn shorts(v: simd<i32, 8>) -> simd<i16, 8> {
     std.simd.i16x8.from_array(b)
 }
 
+/// The lanes of `a`, then those of `b`, without their upper halves.
+@inline(always)
+priv fn shorts4(a: simd<i32, 4>, b: simd<i32, 4>) -> simd<i16, 8> {
+    let x = std.simd.i32x4.to_array(a)
+    let y = std.simd.i32x4.to_array(b)
+    std.simd.i16x8.from_array([x[0].to_i16(), x[1].to_i16(), x[2].to_i16(), x[3].to_i16(), y[0].to_i16(), y[1].to_i16(), y[2].to_i16(), y[3].to_i16()])
+}
+
+@inline(always)
+priv fn joined(a: simd<i32, 4>, b: simd<i32, 4>) -> simd<i32, 8> {
+    let x = std.simd.i32x4.to_array(a)
+    let y = std.simd.i32x4.to_array(b)
+    std.simd.i32x8.from_array([x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]])
+}
+
+/// Lanes with twice the room. For WebAssembly the compiler does that lane by lane, so there each comes to the upper half of its
+/// new place first.
+@inline(always)
+@overflow(wrap)
+priv fn widened(v: simd<i16, 8>) -> simd<i32, 8> {
+    if !ON_WASM { return std.simd.i32x8.widen_i16(v) }
+    let half = std.simd.i32x4.splat(16)
+    joined(as_numbers(mesh_low(v, v)) >> half, as_numbers(mesh_high(v, v)) >> half)
+}
+
+@inline(always)
+priv fn as_numbers(v: simd<i16, 8>) -> simd<i32, 4> {
+    let b = [0u8; 16]
+    std.simd.i16x8.store(v, mut b, 0)
+    std.simd.i32x4.load(b, 0)
+}
+
 /// The upper halves of the products with `k`.
 @inline(always)
 @overflow(wrap)
-priv fn times(v: simd<i16, 8>, k: simd<i16, 8>) -> simd<i16, 8> { shorts((std.simd.i32x8.widen_i16(v) * std.simd.i32x8.widen_i16(k)) >> std.simd.i32x8.splat(16)) }
+priv fn times(v: simd<i16, 8>, k: simd<i16, 8>) -> simd<i16, 8> {
+    if ON_WASM {
+        let none = fill(0i16)
+        let half = std.simd.i32x4.splat(16)
+        return shorts4(std.simd.i16x8.madd(mesh_low(v, none), mesh_low(k, none)) >> half, std.simd.i16x8.madd(mesh_high(v, none), mesh_high(k, none)) >> half)
+    }
+    shorts((std.simd.i32x8.widen_i16(v) * std.simd.i32x8.widen_i16(k)) >> std.simd.i32x8.splat(16))
+}
 
 @inline(always)
 @overflow(wrap)
@@ -213,6 +252,12 @@ priv fn turn(r: Rows) -> Rows {
 @inline(always)
 @overflow(wrap)
 priv fn mixed(x: simd<i16, 8>, p: i16, y: simd<i16, 8>, q: i16, more: i32, by: i32) -> simd<i16, 8> {
+    if ON_WASM {
+        let k = mesh_low(fill(p), fill(q))
+        let up = std.simd.i32x4.splat(more)
+        let down = std.simd.i32x4.splat(by)
+        return shorts4((std.simd.i16x8.madd(mesh_low(x, y), k) + up) >> down, (std.simd.i16x8.madd(mesh_high(x, y), k) + up) >> down)
+    }
     shorts((std.simd.i32x8.widen_i16(x) * std.simd.i32x8.widen_i16(fill(p)) + std.simd.i32x8.widen_i16(y) * std.simd.i32x8.widen_i16(fill(q)) + std.simd.i32x8.splat(more)) >> std.simd.i32x8.splat(by))
 }
 
@@ -370,7 +415,7 @@ priv fn tabled(v: simd<u8, 16>, t: [u8; 16]) -> simd<u8, 16> { std.simd.u8x16.sw
 
 /// `a + b - c` for each byte, or the closest there is.
 @inline(always)
-priv fn sloped(a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(a, std.simd.u8x16.sat_sub(b, c)), std.simd.u8x16.sat_sub(c, b)) }
+priv fn sloped(a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>) -> simd<u8, 16> { minus_u8(std.simd.u8x16.sat_add(a, minus_u8(b, c)), minus_u8(c, b)) }
 
 /// The two averages of the edge that the predictors pick from, and the first two predictions.
 @derive(Copy)

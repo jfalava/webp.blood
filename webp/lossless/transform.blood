@@ -51,8 +51,8 @@ priv fn average(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
 @inline(always)
 @overflow(wrap)
 priv fn distance4(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u32, 4> {
-    let d = std.simd.u8x16.sat_sub(a, b) | std.simd.u8x16.sat_sub(b, a)
-    std.simd.u8x16.udot(std.simd.u32x4.splat(0u32), d, splat(1u8))
+    let d = minus_u8(a, b) | minus_u8(b, a)
+    with_bytes(std.simd.u32x4.splat(0u32), d)
 }
 
 /// VP8L predictor `mode` for the four pixels at `at`, away from the first row and column.
@@ -82,15 +82,15 @@ priv fn predict(mode: u32, px: [u8], at: u64, stride: u64) -> simd<u8, 16> {
         return (l & v) | (t & ~v)
     }
     if mode == 12 {
-        let up = std.simd.u8x16.sat_sub(t, tl)
-        let down = std.simd.u8x16.sat_sub(tl, t)
-        return std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(l, up), down)
+        let up = minus_u8(t, tl)
+        let down = minus_u8(tl, t)
+        return minus_u8(std.simd.u8x16.sat_add(l, up), down)
     }
     let a = average(l, t)
     let half = splat(0x7fu8)
-    let up = (std.simd.u8x16.sat_sub(a, tl) >> splat(1u8)) & half
-    let down = (std.simd.u8x16.sat_sub(tl, a) >> splat(1u8)) & half
-    std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(a, up), down)
+    let up = (minus_u8(a, tl) >> splat(1u8)) & half
+    let down = (minus_u8(tl, a) >> splat(1u8)) & half
+    minus_u8(std.simd.u8x16.sat_add(a, up), down)
 }
 
 const SELECT: [[u8; 16]; 16] = [
@@ -185,7 +185,7 @@ priv fn cost_of(mode: u32, late: bool, px: [u8], stride: u64, from: u64, to: u64
             let a = m | (m >> one)
             let b = a | (a >> splat(2u8))
             let c = b | (b >> splat(4u8))
-            sum = std.simd.u8x16.udot(sum, std.simd.u8x16.popcount(c), one)
+            sum = with_bytes(sum, std.simd.u8x16.popcount(c))
             at += 16
         }
         row += step
@@ -341,7 +341,7 @@ priv fn lengths8(sum: simd<u32, 4>, d: simd<u8, 32>) -> simd<u32, 4> {
     let b = a | (a >> std.simd.u8x32.splat(2u8))
     let t = [0u8; 32]
     std.simd.u8x32.store(std.simd.u8x32.popcount(b | (b >> std.simd.u8x32.splat(4u8))), mut t, 0)
-    std.simd.u8x16.udot(std.simd.u8x16.udot(sum, load(t, 0), splat(1u8)), load(t, 16), splat(1u8))
+    with_bytes(with_bytes(sum, load(t, 0)), load(t, 16))
 }
 
 @overflow(wrap)

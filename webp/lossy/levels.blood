@@ -42,7 +42,7 @@ priv fn refill(mut r: Reader, data: [u8]) {
 @overflow(wrap)
 priv fn split_of(range: u64, prob: u64, rest: u64) -> u64 {
     let gap = range.leading_zeros()
-    if on_wasm() { return (((range << gap) >> 56) * (prob >> 56) + (rest >> 48)) >> 8 << (56 - gap) }
+    if ON_WASM { return (((range << gap) >> 56) * (prob >> 56) + (rest >> 48)) >> 8 << (56 - gap) }
     (std.u64.mul_wide(range, prob).hi + (rest >> gap)) & ((0 - (1i64 << 56)) >> gap.to_i64()).to_u64()
 }
 

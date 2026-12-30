@@ -13,11 +13,11 @@ priv fn factor(whole: u16, part: u16) -> Factor {
 }
 
 @derive(Copy)
-priv struct Factors { luma: Factor, red: Factor, green_u: Factor, green_v: Factor, blue: Factor }
+priv struct Factors { luma: Factor, red: Factor, green_u: Factor, green_v: Factor, blue: Factor, veil: simd<u8, 16> }
 
 @inline(always)
 priv fn colour_factors() -> Factors {
-    Factors { luma: factor(74u16, 133u16), red: factor(102u16, 37u16), green_u: factor(25u16, 19u16), green_v: factor(52u16, 8u16), blue: factor(129u16, 26u16) }
+    Factors { luma: factor(74u16, 133u16), red: factor(102u16, 37u16), green_u: factor(25u16, 19u16), green_v: factor(52u16, 8u16), blue: factor(129u16, 26u16), veil: splat(0u8.black_box()) }
 }
 
 /// `v` times a factor, plus `to`.
@@ -34,6 +34,11 @@ priv fn wide16(v: simd<u8, 16>) -> simd<u16, 16> {
     std.simd.u16x16.from_array(b)
 }
 
+/// `v`, but the compiler can't tell. For WebAssembly it would merge the steps that made it with those that follow, into many more
+/// than both.
+@inline(always)
+priv fn veiled(f: Factors, v: simd<u8, 16>) -> simd<u8, 16> { if ON_WASM { v ^ f.veil } else { v } }
+
 /// `v` / 64, at most 255, in the low bytes. The high ones hold 3, the price of doing without a comparison.
 @inline(always)
 priv fn least_byte(v: simd<u16, 16>) -> simd<u16, 16> { std.simd.u16x16.sat_add(v, std.simd.u16x16.splat(49152u16)) >> std.simd.u16x16.splat(6u16) }
@@ -44,8 +49,8 @@ priv fn least_byte(v: simd<u16, 16>) -> simd<u16, 16> { std.simd.u16x16.sat_add(
 priv fn convert16(f: Factors, y: simd<u8, 16>, u: simd<u8, 16>, v: simd<u8, 16>, mut to: [u8], at: u64) {
     let none = std.simd.u16x16.splat(0u16)
     let l = add_times(none, wide16(y), f.luma)
-    let uu = wide16(u)
-    let vv = wide16(v)
+    let uu = wide16(veiled(f, u))
+    let vv = wide16(veiled(f, v))
     let red = least_byte(std.simd.u16x16.sat_sub(add_times(l, vv, f.red), std.simd.u16x16.splat(14234u16)))
     let green = least_byte(std.simd.u16x16.sat_sub(l + std.simd.u16x16.splat(8708u16), add_times(add_times(none, uu, f.green_u), vv, f.green_v)))
     let blue = least_byte(std.simd.u16x16.sat_sub(add_times(l, uu, f.blue), std.simd.u16x16.splat(17685u16)))

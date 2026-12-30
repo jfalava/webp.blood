@@ -94,7 +94,7 @@ priv fn read_amounts(data: [u8], dense: bool, look: Look, probs: [u8; 4096], lin
             beside = beside & keep
         } else {
             let steps = look.steps[row.blocks[mx].part.to_u64()]
-            let (a, b) = if !on_wasm() && dense { read_many(mut now.from[own], data, probs, links, whole, steps, mut now.above[mx], mut beside, mut row.levels[used]) }
+            let (a, b) = if !ON_WASM && dense { read_many(mut now.from[own], data, probs, links, whole, steps, mut now.above[mx], mut beside, mut row.levels[used]) }
                 else { read_few(mut now.from[own], data, probs, links, whole, steps, mut now.above[mx], mut beside, mut row.levels[used]) }
             has = a
             further = b
@@ -269,8 +269,8 @@ priv fn read_head(data: [u8], w: u64, h: u64, mut probs: [u8; 4096], mut links: 
     for i in 0..PROBS { if bit(mut r, data, UPDATE_PROB[i].to_u64()) { given[i] = prob_of(mut r, data).to_u8() } }
     spread_probs(given, mut probs)
     // Worth preparing if there are enough levels.
-    let dense = !on_wasm() && data.len() > DENSE
-    if !on_wasm() && dense { links_of(mut probs, mut links) }
+    let dense = !ON_WASM && data.len() > DENSE
+    if !ON_WASM && dense { links_of(mut probs, mut links) }
     let skips = bit(mut r, data, 128)
     let skip_prob = if skips { prob_of(mut r, data) } else { 1u64 }
 

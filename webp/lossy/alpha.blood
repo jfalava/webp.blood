@@ -68,9 +68,9 @@ priv fn next_alpha(mut a: Alpha, w: u64, rows: u64, mut rgba: [u8]) {
                 now = running_sum(own) + t + splat(v - corner)
                 // That holds as long as no guess had to be clipped.
                 let left = std.simd.u8x16.alignr(splat(v), now, 15)
-                let up = std.simd.u8x16.sat_sub(t, before)
-                let down = std.simd.u8x16.sat_sub(before, t)
-                let clipped = std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(left, up), down)
+                let up = minus_u8(t, before)
+                let down = minus_u8(before, t)
+                let clipped = minus_u8(std.simd.u8x16.sat_add(left, up), down)
                 if ((clipped ^ (left + up - down)) > splat(0u8)).any() {
                     let one = std.simd.u8x16.to_array(own)
                     for i in 0..16u64 {

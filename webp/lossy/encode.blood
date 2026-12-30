@@ -430,8 +430,8 @@ priv fn guess_small(own: simd<u8, 16>, e: Edge, light: [i16], mut g: Guess) {
     std.simd.i16x8.store_slice(b, mut g.rough, 8)
     let four = std.simd.i32x8.splat(4)
     g.keys = Keys {
-        a: (std.simd.i32x8.widen_i16(a + std.simd.i16x8.load_slice(light, 0)) << four) | std.simd.i32x8.load_slice(NUMBERS, 0)
-        b: (std.simd.i32x8.widen_i16(b + std.simd.i16x8.load_slice(light, 8)) << four) | std.simd.i32x8.load_slice(NUMBERS, 8)
+        a: (widened(a + std.simd.i16x8.load_slice(light, 0)) << four) | std.simd.i32x8.load_slice(NUMBERS, 0)
+        b: (widened(b + std.simd.i16x8.load_slice(light, 8)) << four) | std.simd.i32x8.load_slice(NUMBERS, 8)
     }
 }
 
