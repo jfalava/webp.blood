@@ -34,20 +34,26 @@ priv fn running_sum(v: simd<u8, 16>) -> simd<u8, 16> {
     c + std.simd.u8x16.alignr(none, c, 8)
 }
 
-/// Put the alpha of `w` x `h` pixels into `rgba`. It starts at byte 1 of `data`, with `step` bytes from one
-/// value to the next (1 or 4). `filter` tells what was taken from each: 0 nothing, 1 the value to the left,
-/// 2 the one above, 3 a guess from the slope of both.
+/// The alpha of a lossy picture. It starts at byte 1 of `data`, with `step` bytes from one value to the next (1 or 4).
+/// `filter` tells what was taken from each: 0 nothing, 1 the value to the left, 2 the one above, 3 a guess from the slope of
+/// both. `done` rows are on the pixels, and `last` is the last of them, from byte 16 on.
+priv struct Alpha { data: Vec<u8>, step: u64, filter: u32, done: u64, last: Vec<u8> }
+
+priv fn alpha_of(move data: Vec<u8>, step: u64, filter: u32, w: u64) -> Alpha { Alpha { data: move data, step, filter, done: 0, last: Vec.filled(w + 32, 0u8) } }
+
+/// Put the alpha of the next `rows` rows of `w` pixels into them.
 @overflow(wrap)
-priv fn set_alpha(data: [u8], step: u64, filter: u32, w: u64, h: u64, mut rgba: [u8]) {
-    // The current row and the one above, from byte 16 on.
+priv fn next_alpha(mut a: Alpha, w: u64, rows: u64, mut rgba: [u8]) {
+    let Alpha { step, filter, done, .. } = a
+    let data = a.data.view_of()
     let row_: Vec<u8> = Vec.filled(w + 32, 0u8)
-    let above_: Vec<u8> = Vec.filled(w + 32, 0u8)
-    for y in 0..h {
+    let above_ = std.mem.take(mut a.last)
+    for y in 0..rows {
         let above = above_.view_of()
         let row = row_.view_of_mut()
-        let at = y * w * step + 1
+        let at = (done + y) * w * step + 1
         // The first row goes by the pixel to the left, the first column by the one above.
-        let kind = if y == 0 && filter > 0 { 1u32 } else { filter }
+        let kind = if done + y == 0 && filter > 0 { 1u32 } else { filter }
         let v = above[16]
         let corner = v
         let x: u64 = 0
@@ -97,6 +103,8 @@ priv fn set_alpha(data: [u8], step: u64, filter: u32, w: u64, h: u64, mut rgba: 
         above_ = move row_
         row_ = move t
     }
+    a.last = move above_
+    a.done += rows
 }
 
 /// Set the alpha of the 16 pixels at `at`.
@@ -117,7 +125,7 @@ priv fn lay_four(v: simd<u8, 16>, mut rgba: [u8], at: u64) {
     std.simd.u8x16.store((load(rgba, at) & keep) | (v & (keep ^ splat(255u8))), mut rgba, at)
 }
 
-/// What a decoder guesses for pixel `x` of row `y` by `filter`, as in `set_alpha`.
+/// What a decoder guesses for pixel `x` of row `y` by `filter`, as in `next_alpha`.
 @inline(always)
 @overflow(wrap)
 priv fn alpha_guess(alpha: [u8], w: u64, x: u64, y: u64, filter: u32) -> u8 {
@@ -164,7 +172,7 @@ priv fn alpha_packed(alpha: [u8], w: u64, h: u64, level: u32, filter: u32) -> Ve
         to[i * 4 + 1] = alpha[i] - alpha_guess(alpha, w, x, y, filter)
         to[i * 4 + 3] = 255u8
     } }
-    let stream = provide { Alone } { encode_over(mut to, w, h, true, level) }
+    let stream = provide { Alone } { encode_over(move held, w, h, true, level) }
     let out: Vec<u8> = Vec.with_capacity(stream.len() - 4)
     out.push((1 | (filter << 2)).to_u8())
     out.push_bytes(stream.view_of()[5..stream.len()])

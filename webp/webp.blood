@@ -134,10 +134,11 @@ pub fn RowEncoder.add(mut e: RowEncoder, rows: [u8]) fails { Error } {
 pub fn RowEncoder.finish(move e: RowEncoder) -> Vec<u8> fails { Error } {
     if e.rows != e.h { fail .BadSize }
     if e.how.lossless {
-        let clear = see_through(e.whole.view_of())
-        for _ in 0..PAD { e.whole.push(0u8) }
-        let data = provide { Alone } { encode_over(mut e.whole.view_of_mut(), e.w, e.h, e.how.exact, e.how.effort) }
-        return file_of(Body { lossless: true, clear, alpha: [], data: move data }, e.w, e.h, e.icc)
+        let RowEncoder { w, h, how, icc, rows: _, whole, intake: _ } = move e
+        let clear = see_through(whole.view_of())
+        for _ in 0..PAD { whole.push(0u8) }
+        let data = provide { Alone } { encode_over(move whole, w, h, how.exact, how.effort) }
+        return file_of(Body { lossless: true, clear, alpha: [], data: move data }, w, h, icc)
     }
     let RowEncoder { w, h, how, icc, rows: _, whole: _, intake } = move e
     file_of(lossy_of(move intake, how), w, h, icc)

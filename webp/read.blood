@@ -26,20 +26,17 @@ pub struct Shown { rgba: Vec<u8>, milliseconds: u32 }
 @overflow(wrap)
 priv fn u24(data: [u8], at: u64) -> u64 { data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16) }
 
-/// The alpha of a lossy picture: every `step` bytes from the second on, still to be unfiltered.
-priv struct Alpha { px: Vec<u8>, step: u64, filter: u32 }
-
 priv fn read_alpha(data: [u8], w: u64, h: u64) -> Alpha fails { Broken } {
     if data.len() < 2 { fail Broken { at: 0 } }
     let how = data[0].to_u32()
     let filter = (how >> 2) & 3
     if how & 3 == 0 {
         if data.len() < w * h + 1 { fail Broken { at: data.len() } }
-        return Alpha { px: data[0..w * h + 1].to_vec(), step: 1, filter }
+        return alpha_of(data[0..w * h + 1].to_vec(), 1, filter, w)
     }
     if how & 3 != 1 { fail Broken { at: 0 } }
     let s = Source { at: 1, held: 0, count: 0, missing: 0 }
-    Alpha { px: read_stream(mut s, data, w, h, false)?, step: 4, filter }
+    alpha_of(read_stream(mut s, data, w, h, false)?, 4, filter, w)
 }
 
 /// The chunks of a picture, from and to where they go: which kind it is, the picture itself, and its alpha if
@@ -72,7 +69,7 @@ priv fn read_picture(data: [u8], w: u64, h: u64) -> Vec<u8> fails { Broken } {
     let out = read_lossy(data[c.at..c.end], w, h)?
     if c.alpha_end > 0 {
         let a = read_alpha(data[c.alpha..c.alpha_end], w, h)?
-        set_alpha(a.px, a.step, a.filter, w, h, mut out.view_of_mut())
+        next_alpha(mut a, w, h, mut out.view_of_mut())
     }
     out
 }
@@ -209,15 +206,15 @@ pub fn decode(file: [u8], max_pixels: u64) -> Picture needs { std.tasks.Tasks } 
     Picture { rgba, width: head.w.to_u32(), height: head.h.to_u32(), icc: file[head.icc..head.icc_end].to_vec() }
 }
 
-/// Decodes a picture a few rows at a time. Of opaque lossy ones, only the rows being worked on are in memory. Others are
-/// decoded first. It runs on one thread, and the pixels are those of [[decode]].
+/// Decodes a picture a few rows at a time. Of lossy ones, only the rows being worked on are in memory, and all of the alpha
+/// if they have any. Others are decoded first. It runs on one thread, and the pixels are those of [[decode]].
 pub struct RowDecoder {
     pub width: u32, pub height: u32
     pub icc: Vec<u8>
     /// The pixels of a picture that can't be decoded by rows, and how many rows have been put out.
     priv whole: Vec<u8>, priv done: u64
-    /// Otherwise the bitstream, and the only item says where decoding stands.
-    priv data: Vec<u8>, priv rolling: Vec<Rolling>
+    /// Otherwise the bitstream, and the only item says where decoding stands. The alpha is an only item as well, if there is any.
+    priv data: Vec<u8>, priv rolling: Vec<Rolling>, priv alpha: Vec<Alpha>
 }
 
 /// Opens a file with up to `max_pixels` pixels.
@@ -226,14 +223,16 @@ pub fn RowDecoder.new(file: [u8], max_pixels: u64) -> RowDecoder fails { DecodeE
     if !head.animated {
         let body = file[12..file.len()]
         let c = try { chunks_of(body)? } catch { Broken { .. } => fail .Malformed }
-        if !c.lossless && c.alpha_end == 0 {
+        if !c.lossless {
+            let alpha: Vec<Alpha> = []
+            if c.alpha_end > 0 { alpha.push(try { read_alpha(body[c.alpha..c.alpha_end], head.w, head.h)? } catch { Broken { .. } => fail .Malformed }) }
             let data = body[c.at..c.end].to_vec()
             let rolling = try { rolling_new(data, head.w, head.h)? } catch { Broken { .. } => fail .Malformed }
-            return RowDecoder { width: head.w.to_u32(), height: head.h.to_u32(), icc: file[head.icc..head.icc_end].to_vec(), whole: [], done: 0, data: move data, rolling: [move rolling] }
+            return RowDecoder { width: head.w.to_u32(), height: head.h.to_u32(), icc: file[head.icc..head.icc_end].to_vec(), whole: [], done: 0, data: move data, rolling: [move rolling], alpha: move alpha }
         }
     }
     let Picture { rgba, width, height, icc } = provide { std.tasks.Tasks.Deterministic } { decode(file, max_pixels)? }
-    RowDecoder { width, height, icc, whole: move rgba, done: 0, data: [], rolling: [] }
+    RowDecoder { width, height, icc, whole: move rgba, done: 0, data: [], rolling: [], alpha: [] }
 }
 
 /// Puts the next rows at the start of `out`, which needs room for 40 of them or all there are, and returns how many. That's 0 after
@@ -246,6 +245,7 @@ pub fn RowDecoder.next(mut d: RowDecoder, mut out: [u8]) -> u64 fails { DecodeEr
     else if n > 0 {
         n = 0
         while n == 0 { n = try { rolling_next(mut d.rolling[0], d.data, mut out)? } catch { Broken { .. } => fail .Malformed } }
+        if d.alpha.len() > 0 { next_alpha(mut d.alpha[0], d.width.to_u64(), n, mut out) }
     }
     d.done += n
     n
@@ -321,6 +321,6 @@ priv fn read_picture_wide(data: [u8], w: u64, h: u64) -> Vec<u8> needs { std.tas
     }
     let out = read?
     let a = alpha?
-    set_alpha(a.px, a.step, a.filter, w, h, mut out.view_of_mut())
+    next_alpha(mut a, w, h, mut out.view_of_mut())
     out
 }

@@ -3,6 +3,16 @@ namespace webp
 /// Pixels that are split at once. Copies end where a block does.
 const STRETCH: u64 = 1 << 17
 
+/// A copy that the search has found, in 32 bits: its length, up to 4095, or 0 for none, and its distance code.
+@inline(always)
+@overflow(wrap)
+priv fn found_at(length: u64, code: u32) -> u32 { (length << 20).to_u32() | (code - 1) }
+@inline(always)
+priv fn far_length(v: u32) -> u64 { (v >> 20).to_u64() }
+@inline(always)
+@overflow(wrap)
+priv fn far_code(v: u32) -> u64 { (v & 0xfffff).to_u64() + 1 }
+
 @inline(always)
 @overflow(wrap)
 priv fn value(px: [u8], i: u64, wide: u64) -> u32 { if wide == 0 { px[i].to_u32() } else { std.bytes.load_u32_le(px, i * 4) } }
@@ -115,7 +125,7 @@ priv fn like_row(px: [u8], y: u64, w: u64, wide: u64, mut rows: [u32]) -> u64 {
 /// at none inside copies of `good` pixels.
 @inline(always)
 @overflow(wrap)
-priv fn search(px: [u8], n: u64, w: u64, from: u64, to: u64, depth: u64, good: u64, wide: u64, mut heads: [u32], mut links: [u32], mut rows: [u32], mut cache: [u32], above: [u16], left: [u16], mut far: [u16], mut code: [u32], mut single_: [u64]) {
+priv fn search(px: [u8], n: u64, w: u64, from: u64, to: u64, depth: u64, good: u64, wide: u64, mut heads: [u32], mut links: [u32], mut rows: [u32], mut cache: [u32], above: [u16], left: [u16], mut far: [u32], mut known: [u8]) {
     let mask = heads.len() - 1
     let length: u64 = 0
     let distance: u64 = 0
@@ -126,14 +136,13 @@ priv fn search(px: [u8], n: u64, w: u64, from: u64, to: u64, depth: u64, good: u
     let edge = from
     let i = from
     while wide > 0 && i < to {
-        let t = single(pixel(px, i), mut cache)
-        single_[i - from] = t
+        known[i - from] = if known_or_kept(pixel(px, i), mut cache) { 1u8 } else { 0u8 }
         i += 1
         // The cache knows the pixels that follow if they are the same.
         let same = if i < to { left[i - from].to_u64() } else { 0 }
         if same < 4 { continue }
-        let t = single(pixel(px, i), mut cache)
-        for k in i - from..i - from + same { single_[k] = t }
+        let t = if known_or_kept(pixel(px, i), mut cache) { 1u8 } else { 0u8 }
+        for k in i - from..i - from + same { known[k] = t }
         i += same
     }
     i = from
@@ -149,7 +158,7 @@ priv fn search(px: [u8], n: u64, w: u64, from: u64, to: u64, depth: u64, good: u
                 let l = alike(px, i, i - d, if to - i < 4095 { to - i } else { 4095 }, wide)
                 if l >= w {
                     named = distance_code(d, w).to_u32()
-                    for j in 0..l { far[k + j] = (l - j).to_u16(); code[k + j] = named }
+                    for j in 0..l { far[k + j] = found_at(l - j, named) }
                     // Rows inside the copy are remembered from their first time.
                     i += l
                     length = 0
@@ -218,8 +227,7 @@ priv fn search(px: [u8], n: u64, w: u64, from: u64, to: u64, depth: u64, good: u
                 if found { named = distance_code(distance, w).to_u32() }
             }
         }
-        far[k] = length.to_u16()
-        code[k] = named
+        far[k] = found_at(length, named)
         i += 1
     }
 }
@@ -267,11 +275,11 @@ priv fn length_prices(prices: [u32], count: u64) -> Vec<u32> {
 }
 
 /// The cheapest split of the pixels from `from` to `to`. For each of them there is how long the copies
-/// from the row above, from the left and from further away are, the code of the last one and, unless
-/// only green counts, its token as a single pixel. `blank` is a pixel without its green. Returns how many tokens it put into `out`.
+/// from the row above and from the left are, the best one from further away and, unless
+/// only green counts, whether the cache knows it. `blank` is a pixel without its green. Returns how many tokens it put into `out`.
 @inline(always)
 @overflow(wrap)
-priv fn cheapest_block(px: [u8], w: u64, from: u64, to: u64, wide: u64, above: [u16], left: [u16], far: [u16], code: [u32], singles: [u64], blank: u64, prices: [u32], lengths: [u32], plan: Plan, mut cost: [u32], mut choice: [u32], mut out: [u64]) -> u64 {
+priv fn cheapest_block(px: [u8], w: u64, from: u64, to: u64, wide: u64, above: [u16], left: [u16], far: [u32], known: [u8], blank: u32, prices: [u32], lengths: [u32], plan: Plan, mut cost: [u32], mut choice: [u32], mut out: [u8]) -> u64 {
     let n = to - from
     for k in n..n + 8 { cost[k] = 0 }
     let i = n
@@ -313,15 +321,16 @@ priv fn cheapest_block(px: [u8], w: u64, from: u64, to: u64, wide: u64, above: [
         let length = lengths[g * PRICED..(g + 1) * PRICED]
         let row = price[DIST]
         let next = price[DIST + 1]
-        let rest = price[RED] + price[BLUE] + price[ALPHA + (blank >> 24)]
+        let rest = price[RED] + price[BLUE] + price[ALPHA + (blank >> 24).to_u64()]
         while i > start {
             i -= 1
             let a = above[i].to_u64()
             let b = left[i].to_u64()
-            let c = far[i].to_u64()
+            let c = far_length(far[i])
             let one = if wide == 0 { price[GREEN + px[from + i].to_u64()] + rest } else {
-                let t = singles[i]
-                if t >= CACHED { price[CACHE + ((t >> 32) & 1023)] } else { price[GREEN + ((t >> 8) & 255)] + price[RED + ((t >> 16) & 255)] + price[BLUE + (t & 255)] + price[ALPHA + ((t >> 24) & 255)] }
+                let p = pixel(px, from + i)
+                let t = p.to_u64()
+                if known[i] != 0u8 { price[CACHE + cache_key(p)] } else { price[GREEN + ((t >> 8) & 255)] + price[RED + ((t >> 16) & 255)] + price[BLUE + (t & 255)] + price[ALPHA + ((t >> 24) & 255)] }
             }
             let best = ((LIFT + one) << 4) | 12
             // In the parts split to judge prices, copies may reach past the end.
@@ -336,7 +345,7 @@ priv fn cheapest_block(px: [u8], w: u64, from: u64, to: u64, wide: u64, above: [
                     let m = if kind == 0 { a } else if kind == 1 { b } else { c }
                     if m < 256 { continue }
                     let l = prefix(m)
-                    let d = prefix(if kind == 2 { code[i].to_u64() } else { kind.to_u64() + 1 })
+                    let d = prefix(if kind == 2 { far_code(far[i]) } else { kind.to_u64() + 1 })
                     let v = price[LENGTH + l.symbol] + price[DIST + d.symbol] + ((l.bits + d.bits) * 256).to_u32() + cost[i + m] - after + LIFT
                     let v = (v << 4) | (kind * 4 + 3)
                     if v < best { best = v }
@@ -346,7 +355,7 @@ priv fn cheapest_block(px: [u8], w: u64, from: u64, to: u64, wide: u64, above: [
                 if a > 0 { v = std.simd.u32x4.min(v, weigh(0, a, i, row, after, length, cost)) }
                 if b > 0 { v = std.simd.u32x4.min(v, weigh(4, b, i, next, after, length, cost)) }
                 if c > 0 {
-                    let d = prefix(code[i].to_u64())
+                    let d = prefix(far_code(far[i]))
                     v = std.simd.u32x4.min(v, weigh(8, c, i, price[DIST + d.symbol] + (d.bits * 256).to_u32(), after, length, cost))
                 }
                 best = least4(v)
@@ -360,13 +369,13 @@ priv fn cheapest_block(px: [u8], w: u64, from: u64, to: u64, wide: u64, above: [
     while i < n {
         let c = choice[i].to_u64()
         if c == 12 {
-            out[made] = if wide == 0 { blank | (px[from + i].to_u64() << 8) } else { singles[i] }
+            put_token(mut out, made, if wide == 0 { (blank | (px[from + i].to_u32() << 8)).to_u64() } else { single(pixel(px, from + i), known[i] != 0u8) })
             i += 1
         } else {
-            let m = if c < 4 { above[i].to_u64() } else if c < 8 { left[i].to_u64() } else { far[i].to_u64() }
+            let m = if c < 4 { above[i].to_u64() } else if c < 8 { left[i].to_u64() } else { far_length(far[i]) }
             if m > n - i { m = n - i }
             let l = if m < 4 { (c & 3) + 1 } else { m - 3 + (c & 3) }
-            out[made] = COPY | (l << 32) | (if c < 4 { 1 } else if c < 8 { 2 } else { code[i].to_u64() })
+            put_token(mut out, made, copy_of(l, if c < 4 { 1 } else if c < 8 { 2 } else { far_code(far[i]) }))
             i += l
         }
         made += 1
@@ -401,7 +410,7 @@ priv fn gain(m: u64, start: u32, usual: u32, lengths: [u32]) -> i32 {
 /// groups for a careful one by. A single pixel costs about `usual`.
 @inline(always)
 @overflow(wrap)
-priv fn greedy_block(px: [u8], from: u64, to: u64, wide: u64, above: [u16], left: [u16], far: [u16], code: [u32], singles: [u64], blank: u64, prices: [u32], lengths: [u32], usual: u32, mut out: [u64]) -> u64 {
+priv fn greedy_block(px: [u8], from: u64, to: u64, wide: u64, above: [u16], left: [u16], far: [u32], known: [u8], blank: u32, prices: [u32], lengths: [u32], usual: u32, mut out: [u8]) -> u64 {
     let n = to - from
     let made: u64 = 0
     let i: u64 = 0
@@ -414,7 +423,7 @@ priv fn greedy_block(px: [u8], from: u64, to: u64, wide: u64, above: [u16], left
     let place: u64 = 0
     while i < n {
         if !ready {
-            let (v, m, d) = best_copy(i, n, above, left, far, code, prices, lengths, row, next, usual)
+            let (v, m, d) = best_copy(i, n, above, left, far, prices, lengths, row, next, usual)
             best = v
             long = m
             place = d
@@ -422,14 +431,14 @@ priv fn greedy_block(px: [u8], from: u64, to: u64, wide: u64, above: [u16], left
         ready = false
         if best > 0 && i + 1 < n {
             // Starting a pixel later may save more.
-            let (other, m, d) = best_copy(i + 1, n, above, left, far, code, prices, lengths, row, next, usual)
+            let (other, m, d) = best_copy(i + 1, n, above, left, far, prices, lengths, row, next, usual)
             if other > best { best = other; long = m; place = d; ready = true }
         }
         if best <= 0 || ready {
-            out[made] = if wide == 0 { blank | (px[from + i].to_u64() << 8) } else { singles[i] }
+            put_token(mut out, made, if wide == 0 { (blank | (px[from + i].to_u32() << 8)).to_u64() } else { single(pixel(px, from + i), known[i] != 0u8) })
             i += 1
         } else {
-            out[made] = COPY | (long << 32) | place
+            put_token(mut out, made, copy_of(long, place))
             i += long
         }
         made += 1
@@ -439,29 +448,26 @@ priv fn greedy_block(px: [u8], from: u64, to: u64, wide: u64, above: [u16], left
 
 @inline(always)
 @overflow(wrap)
-priv fn best_copy(i: u64, n: u64, above: [u16], left: [u16], far: [u16], code: [u32], prices: [u32], lengths: [u32], row: u32, next: u32, usual: u32) -> (i32, u64, u64) {
+priv fn best_copy(i: u64, n: u64, above: [u16], left: [u16], far: [u32], prices: [u32], lengths: [u32], row: u32, next: u32, usual: u32) -> (i32, u64, u64) {
     let a = above[i].to_u64()
     let b = left[i].to_u64()
-    let c = far[i].to_u64()
+    let c = far_length(far[i])
     let best = gain(a, row, usual, lengths)
     let long = a
     let place: u64 = 1
     let v = gain(b, next, usual, lengths)
     if v > best { best = v; long = b; place = 2 }
     if c > long {
-        let d = prefix(code[i].to_u64())
+        let d = prefix(far_code(far[i]))
         let v = gain(c, prices[DIST + d.symbol] + (d.bits * 256).to_u32(), usual, lengths)
-        if v > best { best = v; long = c; place = code[i].to_u64() }
+        if v > best { best = v; long = c; place = far_code(far[i]) }
     }
     (best, if long > n - i { n - i } else { long }, place)
 }
 
-/// Split a picture that is mostly copies as cheaply as possible. The first split goes by `price`,
-/// `again` further ones by the codes the last one led to. With `indexed` only green tells pixels apart.
+/// The green of `n` pixels.
 @overflow(wrap)
-priv fn split(logs: [u32], px: [u8], w: u64, h: u64, price: [u32], effort: Effort, indexed: bool, mut cache: [u32], mut tokens: [u64]) -> u64 needs { Hands } {
-    if !indexed { return split_as(2, logs, px, w, h, price, effort, 0, mut cache, mut tokens) }
-    let n = w * h
+priv fn greens_of(px: [u8], n: u64) -> Vec<u8> {
     let held: Vec<u8> = Vec.filled(n + PAD, 0u8)
     let small = held.view_of_mut()
     let low = std.simd.u8x16.from_array([1, 5, 9, 13, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128])
@@ -471,13 +477,36 @@ priv fn split(logs: [u32], px: [u8], w: u64, h: u64, price: [u32], effort: Effor
         i += 4
     }
     for k in n..n + PAD { small[k] = 0u8 }
-    // Alpha is the same everywhere: 255, or 0 once predicted.
-    split_as(0, logs, small, w, h, price, effort, (pixel(px, 0) & 0xff000000).to_u64(), mut cache, mut tokens)
+    move held
 }
 
+/// Make room for the tokens of `more` further pixels after the first `made`. Pictures with many copies never need room for all `n`.
+@overflow(wrap)
+priv fn tokens_grow_to(mut tokens: Vec<u8>, made: u64, more: u64, n: u64) {
+    let need = (made + more + 8) * EACH
+    if need <= tokens.len() { return }
+    let grown: Vec<u8> = Vec.filled(std.num.min(need + need / 2, (n + 8) * EACH), 0u8)
+    let to = grown.view_of_mut()
+    let _ = std.slice.copy_bytes(mut to[0..made * EACH], tokens.view_of()[0..made * EACH])
+    tokens = move grown
+}
+
+/// Split a picture that is mostly copies as cheaply as possible. The first split goes by `price`, `again` further ones by the
+/// codes the last one led to. If only their green tells pixels apart, it lets go of the others, as nobody needs them after this.
+@overflow(wrap)
+priv fn split(logs: [u32], mut px: Vec<u8>, w: u64, h: u64, price: [u32], effort: Effort, indexed: bool, mut cache: [u32], mut tokens: Vec<u8>) -> u64 needs { Hands } {
+    if !indexed { return split_as(2, logs, px, w, h, price, effort, 0, mut cache, mut tokens) }
+    // Alpha is the same everywhere: 255, or 0 once predicted.
+    let blank = pixel(px, 0) & 0xff000000
+    let small = greens_of(px, w * h)
+    px = []
+    split_as(0, logs, small, w, h, price, effort, blank, mut cache, mut tokens)
+}
+
+/// `split` for whole pixels, where `wide` is 2, or for their green alone, where it is 0 and `blank` is the rest of them all.
 @inline(always)
 @overflow(wrap)
-priv fn split_as(wide: u64, logs: [u32], px: [u8], w: u64, h: u64, price: [u32], effort: Effort, blank: u64, mut cache: [u32], mut tokens: [u64]) -> u64 needs { Hands } {
+priv fn split_as(wide: u64, logs: [u32], px: [u8], w: u64, h: u64, price: [u32], effort: Effort, blank: u32, mut cache: [u32], mut tokens: Vec<u8>) -> u64 needs { Hands } {
     let n = w * h
     let table: Vec<u32> = Vec.filled(slots_for(n), 0u32)
     let chain: Vec<u32> = Vec.filled(if n <= WINDOW { n } else { WINDOW + 1 }, 0u32)
@@ -492,14 +521,12 @@ priv fn split_as(wide: u64, logs: [u32], px: [u8], w: u64, h: u64, price: [u32],
     let block = if n < STRETCH { n } else { STRETCH }
     let held_above: Vec<u16> = Vec.filled(block, 0u16)
     let held_left: Vec<u16> = Vec.filled(block, 0u16)
-    let held_far: Vec<u16> = Vec.filled(room, 0u16)
-    let held_code: Vec<u32> = Vec.filled(room, 0u32)
-    let held_single: Vec<u64> = Vec.filled(own, 0u64)
+    let held_far: Vec<u32> = Vec.filled(room, 0u32)
+    let held_known: Vec<u8> = Vec.filled(own, 0u8)
     let above = held_above.view_of_mut()
     let left = held_left.view_of_mut()
     let far = held_far.view_of_mut()
-    let code = held_code.view_of_mut()
-    let singles = held_single.view_of_mut()
+    let known = held_known.view_of_mut()
     // A power of two and room for one more vector. Clearing more than small pictures need takes longer than splitting them.
     let room: u64 = 16
     while room < block + 8 { room *= 2 }
@@ -531,19 +558,21 @@ priv fn split_as(wide: u64, logs: [u32], px: [u8], w: u64, h: u64, price: [u32],
             let size = to - seen
             runs(px, seen, to, w, wide, mut above[0..size])
             runs(px, seen, to, 1, wide, mut left[0..size])
-            search(px, n, w, seen, to, effort.depth, effort.good, wide, mut heads, mut links, mut rows[0..1024], mut cache, above[0..size], left[0..size], mut far[at..end], mut code[at..end], mut singles[first..last])
+            search(px, n, w, seen, to, effort.depth, effort.good, wide, mut heads, mut links, mut rows[0..1024], mut cache, above[0..size], left[0..size], mut far[at..end], mut known[first..last])
             seen = to
         }
         if fresh {
             let counts = [0u32; 2112]
             let part = if seen / 32 + 1 < STRETCH / 4 { seen / 32 + 1 } else { STRETCH / 4 }
+            tokens_grow_to(mut tokens, 0, part, n)
+            let some = tokens.view_of_mut()
             for b in 0..4u64 {
                 let p = (seen - part) * (b * 2 + 1) / 8
                 let q = p + part
                 runs(px, p, q, w, wide, mut above[0..part])
                 runs(px, p, q, 1, wide, mut left[0..part])
-                let got = cheapest_block(px, w, p, q, wide, above[0..part], left[0..part], far[p..q], code[p..q], singles[if wide > 0 { p } else { 0 }..if wide > 0 { q } else { 0 }], blank, guess, lengths.view_of(), plan, mut cost, mut choice, mut tokens)
-                for t in tokens[0..got] { count_token(t, mut counts) }
+                let got = cheapest_block(px, w, p, q, wide, above[0..part], left[0..part], far[p..q], known[if wide > 0 { p } else { 0 }..if wide > 0 { q } else { 0 }], blank, guess, lengths.view_of(), plan, mut cost, mut choice, mut some)
+                for i in 0..got { count_token(token_at(some, i), mut counts) }
             }
             prices(logs, counts, mut guess)
             lengths = length_prices(guess, 1)
@@ -554,8 +583,11 @@ priv fn split_as(wide: u64, logs: [u32], px: [u8], w: u64, h: u64, price: [u32],
         let end = at + size
         runs(px, from, to, w, wide, mut above[0..size])
         runs(px, from, to, 1, wide, mut left[0..size])
-        if effort.brisk && again > 0 { made += greedy_block(px, from, to, wide, above[0..size], left[0..size], far[at..end], code[at..end], singles[if wide > 0 { at } else { 0 }..if wide > 0 { end } else { 0 }], blank, guess, lengths.view_of(), usual, mut tokens[made..n + 8]) }
-        else { made += cheapest_block(px, w, from, to, wide, above[0..size], left[0..size], far[at..end], code[at..end], singles[if wide > 0 { at } else { 0 }..if wide > 0 { end } else { 0 }], blank, guess, lengths.view_of(), plan, mut cost, mut choice, mut tokens[made..n + 8]) }
+        tokens_grow_to(mut tokens, made, size, n)
+        let list = tokens.view_of_mut()
+        let end_of_list = list.len()
+        if effort.brisk && again > 0 { made += greedy_block(px, from, to, wide, above[0..size], left[0..size], far[at..end], known[if wide > 0 { at } else { 0 }..if wide > 0 { end } else { 0 }], blank, guess, lengths.view_of(), usual, mut list[made * EACH..end_of_list]) }
+        else { made += cheapest_block(px, w, from, to, wide, above[0..size], left[0..size], far[at..end], known[if wide > 0 { at } else { 0 }..if wide > 0 { end } else { 0 }], blank, guess, lengths.view_of(), plan, mut cost, mut choice, mut list[made * EACH..end_of_list]) }
         from = to
     }
     for k in 0..again {
@@ -563,7 +595,7 @@ priv fn split_as(wide: u64, logs: [u32], px: [u8], w: u64, h: u64, price: [u32],
         if k > 0 && made * 8 > n * 7 { break }
         let quick = effort
         quick.rounds = effort.quick
-        let plan = plan_groups(logs, tokens[0..made], w, h, quick)
+        let plan = plan_groups(logs, tokens.view_of()[0..made * EACH + SPARE_BYTES], w, h, quick)
         let table: Vec<u32> = Vec.filled(plan.groups * TABLE, 0u32)
         let all = table.view_of_mut()
         for g in 0..plan.groups { prices(logs, plan.sums.view_of()[g * TABLE..(g + 1) * TABLE], mut all[g * TABLE..(g + 1) * TABLE]) }
@@ -575,7 +607,10 @@ priv fn split_as(wide: u64, logs: [u32], px: [u8], w: u64, h: u64, price: [u32],
             let size = to - from
             runs(px, from, to, w, wide, mut above[0..size])
             runs(px, from, to, 1, wide, mut left[0..size])
-            made += cheapest_block(px, w, from, to, wide, above[0..size], left[0..size], far[from..to], code[from..to], singles[if wide > 0 { from } else { 0 }..if wide > 0 { to } else { 0 }], blank, all, lengths.view_of(), plan, mut cost, mut choice, mut tokens[made..n + 8])
+            tokens_grow_to(mut tokens, made, size, n)
+            let list = tokens.view_of_mut()
+            let end_of_list = list.len()
+            made += cheapest_block(px, w, from, to, wide, above[0..size], left[0..size], far[from..to], known[if wide > 0 { from } else { 0 }..if wide > 0 { to } else { 0 }], blank, all, lengths.view_of(), plan, mut cost, mut choice, mut list[made * EACH..end_of_list])
             from = to
         }
     }

@@ -166,10 +166,10 @@ priv fn size_of(logs: [u32], counts: [u32]) -> u64 {
 @overflow(wrap)
 priv fn count_token(token: u64, mut h: [u32]) {
     if token >= COPY {
-        h[LENGTH + prefix((token >> 32) & 0xffff).symbol] += 1
-        h[DIST + prefix(token & 0xffffffff).symbol] += 1
+        h[LENGTH + prefix(length_of(token)).symbol] += 1
+        h[DIST + prefix(code_of(token)).symbol] += 1
     } else if token >= CACHED {
-        h[CACHE + ((token >> 32) & 0xffff)] += 1
+        h[CACHE + place_of(token)] += 1
     } else {
         h[GREEN + ((token >> 8) & 255)] += 1
         h[RED + ((token >> 16) & 255)] += 1
@@ -185,31 +185,32 @@ priv struct Spot { x: u64, y: u64 }
 @inline(always)
 @overflow(wrap)
 priv fn step(s: Spot, token: u64, w: u64) -> Spot {
-    let x = s.x + (if token >= COPY { (token >> 32) & 0xffff } else { 1u64 })
+    let x = s.x + (if token >= COPY { length_of(token) } else { 1u64 })
     if x < w { return Spot { x, y: s.y } }
     Spot { x: x % w, y: s.y + x / w }
 }
 
 /// What the tokens starting in each prediction tile cost, in 1/256 bits.
 @overflow(wrap)
-priv fn tile_prices(tb: u64, logs: [u32], tokens: [u64], w: u64, h: u64, mut price: [u32]) -> Vec<u64> {
+priv fn tile_prices(tb: u64, logs: [u32], tokens: [u8], w: u64, h: u64, mut price: [u32]) -> Vec<u64> {
     let side: u64 = 1 << tb
     let tw = (w + side - 1) >> tb
     let th = (h + side - 1) >> tb
     let counts = [0u32; 2112]
-    for t in tokens { if t < SKIP { count_token(t, mut counts) } }
+    for i in 0..count_of(tokens) { let t = token_at(tokens, i); if t < SKIP { count_token(t, mut counts) } }
     prices(logs, counts, mut price)
     let out: Vec<u64> = Vec.filled(tw * th, 0u64)
     let s = Spot { x: 0, y: 0 }
-    for t in tokens {
+    for i in 0..count_of(tokens) {
+        let t = token_at(tokens, i)
         if t >= SKIP { s = step(s, t, w); continue }
         let at = (s.y >> tb) * tw + (s.x >> tb)
         let c = if t >= COPY {
-            let l = prefix((t >> 32) & 0xffff)
-            let d = prefix(t & 0xffffffff)
+            let l = prefix(length_of(t))
+            let d = prefix(code_of(t))
             (price[LENGTH + l.symbol] + price[DIST + d.symbol]).to_u64() + (l.bits + d.bits) * 256
         } else if t >= CACHED {
-            price[CACHE + ((t >> 32) & 0xffff)].to_u64()
+            price[CACHE + place_of(t)].to_u64()
         } else {
             (price[GREEN + ((t >> 8) & 255)] + price[RED + ((t >> 16) & 255)] + price[BLUE + (t & 255)] + price[ALPHA + ((t >> 24) & 255)]).to_u64()
         }
@@ -390,7 +391,7 @@ priv fn cross(k: Walk, length: u64, w: u64, shift: u64, tw: u64) -> Walk {
 @inline(always)
 @overflow(wrap)
 priv fn walk(k: Walk, token: u64, w: u64, shift: u64, tw: u64) -> Walk {
-    let length = if token >= COPY { (token >> 32) & 0xffff } else { 1u64 }
+    let length = if token >= COPY { length_of(token) } else { 1u64 }
     if length < k.left { return Walk { tile: k.tile, left: k.left - length, x: k.x + length, y: k.y } }
     cross(k, length, w, shift, tw)
 }
@@ -407,10 +408,10 @@ priv fn more(mut f: [u8], kind: u8) {
 @overflow(wrap)
 priv fn add_kinds(t: u64, kind: [u8], mut f: [u8]) {
     if t >= COPY {
-        more(mut f, kind[LENGTH + prefix((t >> 32) & 0xffff).symbol])
-        more(mut f, kind[DIST + prefix(t & 0xffffffff).symbol])
+        more(mut f, kind[LENGTH + prefix(length_of(t)).symbol])
+        more(mut f, kind[DIST + prefix(code_of(t)).symbol])
     } else if t >= CACHED {
-        more(mut f, kind[CACHE + ((t >> 32) & 1023)])
+        more(mut f, kind[CACHE + place_of(t)])
     } else {
         more(mut f, kind[GREEN + ((t >> 8) & 255)])
         more(mut f, kind[RED + ((t >> 16) & 255)])
@@ -436,7 +437,7 @@ priv struct Kinds { counts: Vec<u8>, parts: Vec<u64> }
 /// Look at the tokens of `s`, which start in the `down` rows of tiles from `top` on. Only every
 /// `skip + 1`th token counts.
 @overflow(wrap)
-priv fn tile_kinds(tokens: [u64], s: Stretch, w: u64, shift: u64, tw: u64, top: u64, down: u64, kinds: [u8], skip: u64) -> Kinds {
+priv fn tile_kinds(tokens: [u8], s: Stretch, w: u64, shift: u64, tw: u64, top: u64, down: u64, kinds: [u8], skip: u64) -> Kinds {
     let out: Vec<u8> = Vec.filled(down * tw * KINDS, 0u8)
     let to = out.view_of_mut()
     let parts: Vec<u64> = Vec.with_capacity(down * tw * 2 + ((down * tw) << shift) + 1)
@@ -450,10 +451,10 @@ priv fn tile_kinds(tokens: [u64], s: Stretch, w: u64, shift: u64, tw: u64, top: 
         let left = k.left
         let took = left
         loop {
-            let t = tokens[i]
+            let t = token_at(tokens, i)
             i += 1
             if (i & skip) == 0 { add_kinds(t, kind, mut to[f..f + KINDS]) }
-            let length = if t >= COPY { (t >> 32) & 0xffff } else { 1u64 }
+            let length = if t >= COPY { length_of(t) } else { 1u64 }
             if length >= left { took += length - left; break }
             left -= length
             if i == n { took -= left; break }
@@ -466,22 +467,22 @@ priv fn tile_kinds(tokens: [u64], s: Stretch, w: u64, shift: u64, tw: u64, top: 
 
 /// Cut `tokens` where they first reach every `rows` rows of tiles, so that no two stretches share a tile.
 @overflow(wrap)
-priv fn stretches(tokens: [u64], w: u64, h: u64, shift: u64, rows: u64) -> Vec<Stretch> {
+priv fn stretches(tokens: [u8], w: u64, h: u64, shift: u64, rows: u64) -> Vec<Stretch> {
     let out: Vec<Stretch> = []
-    let last = Stretch { from: 0, end: tokens.len(), x: 0, y: 0 }
+    let last = Stretch { from: 0, end: count_of(tokens), x: 0, y: 0 }
     let each = (rows << shift) * w
     let goal = each
     let at: u64 = 0
     if goal < w * h {
-        for i in 0..tokens.len() {
+        for i in 0..count_of(tokens) {
             if at >= goal {
                 out.push(Stretch { from: last.from, end: i, x: last.x, y: last.y })
-                last = Stretch { from: i, end: tokens.len(), x: at % w, y: at / w }
+                last = Stretch { from: i, end: count_of(tokens), x: at % w, y: at / w }
                 // A long copy may go past several.
                 while goal <= at { goal += each; if goal <= at { out.push(Stretch { from: i, end: i, x: 0, y: goal / w - 1 }) } }
             }
-            let t = tokens[i]
-            at += if t >= COPY { (t >> 32) & 0xffff } else { 1u64 }
+            let t = token_at(tokens, i)
+            at += if t >= COPY { length_of(t) } else { 1u64 }
         }
     }
     out.push(last)
@@ -490,14 +491,14 @@ priv fn stretches(tokens: [u64], w: u64, h: u64, shift: u64, rows: u64) -> Vec<S
 
 /// Count every token of `parts` in the histogram of its tile's group. The first one is at `from`.
 @overflow(wrap)
-priv fn group_sums(tokens: [u64], from: u64, parts: [u64], group: [u8], groups: u64) -> Vec<u32> {
+priv fn group_sums(tokens: [u8], from: u64, parts: [u64], group: [u8], groups: u64) -> Vec<u32> {
     let sums: Vec<u32> = Vec.filled(TABLE * groups, 0u32)
     let all = sums.view_of_mut()
     let i = from
     for p in parts {
         let at = group[p >> 32].to_u64() * TABLE
         let end = p & 0xffffffff
-        count_tokens(tokens[i..end], mut all[at..at + TABLE])
+        count_tokens(tokens[i * EACH..end * EACH + SPARE_BYTES], mut all[at..at + TABLE])
         i = end
     }
     move sums
@@ -505,10 +506,11 @@ priv fn group_sums(tokens: [u64], from: u64, parts: [u64], group: [u8], groups: 
 
 @inline(always)
 @overflow(wrap)
-priv fn count_tokens(tokens: [u64], mut h: [u32]) {
+priv fn count_tokens(tokens: [u8], mut h: [u32]) {
     // Nearly all literals have the same alpha, and counting them one by one would wait for the last.
     let alpha = h[ALPHA + 255]
-    for t in tokens {
+    for i in 0..count_of(tokens) {
+        let t = token_at(tokens, i)
         if t < CACHED {
             h[GREEN + ((t >> 8) & 255)] += 1
             h[RED + ((t >> 16) & 255)] += 1
@@ -562,14 +564,21 @@ priv fn kind_prices(logs: [u32], counts: [u32], mut out: [u8]) {
 
 /// Find the group that codes each tile best, for those from `first` on.
 @overflow(wrap)
-priv fn nearest(near: [u8], costs: [u8], spoilt: [u32], wide: u64, odd: [u8], first: u64, mut group: [u8]) {
+priv fn nearest(near: [u8], costs: [i16], spoilt: [u32], wide: u64, odd: [u8], first: u64, mut group: [u8]) {
+    let own = [0i16; 256]
     for i in 0..group.len() {
         let t = first + i
         let kind = odd[t]
         if kind == 2 { continue }
+        let k: u64 = 0
+        while k < wide { std.simd.i16x16.store_slice(std.simd.i16x16.widen_u8(load(near, t * wide + k)), mut own, k); k += 16 }
         let best: u32 = 0xffffffff
         for g in 0..spoilt.len() {
-            let c = tile_dot(near, t, costs, g, wide)
+            let p = costs[g * wide..(g + 1) * wide]
+            let sum = std.simd.i32x8.splat(0i32)
+            k = 0
+            while k < wide { sum = sum + std.simd.i16x16.madd(std.simd.i16x16.load_slice(own, k), std.simd.i16x16.load_slice(p, k)); k += 16 }
+            let c = std.simd.i32x8.reduce_add(sum).to_u32()
             if kind == 1 { c += spoilt[g] }
             if c < best { best = c; group[i] = g.to_u8() }
         }
@@ -624,6 +633,7 @@ priv fn cluster(logs: [u32], all: [u8], tiles: u64, most: u64, rounds: u64, plai
     let wide = blocks.len() * 16
     let held_tiles: Vec<u8> = Vec.filled(tiles * wide, 0u8)
     let held_costs: Vec<u8> = Vec.filled(groups * wide, 0u8)
+    let wide_costs: Vec<i16> = Vec.filled(groups * wide, 0i16)
     pick_blocks(all, blocks.view_of(), mut held_tiles.view_of_mut())
     let near = held_tiles.view_of()
     for round in 0..rounds {
@@ -641,7 +651,8 @@ priv fn cluster(logs: [u32], all: [u8], tiles: u64, most: u64, rounds: u64, plai
             spoilt[g] = if others == 0 { into[g * KINDS + plain] * 16 } else { 0 }
         }
         pick_blocks(costs[0..groups * KINDS], blocks.view_of(), mut held_costs.view_of_mut())
-        Hands.nearest_of(near, held_costs.view_of(), spoilt.view_of(), wide, odd.view_of(), mut group)
+        for i in 0..groups * wide { wide_costs[i] = held_costs[i].to_i16() }
+        Hands.nearest_of(near, wide_costs.view_of(), spoilt.view_of(), wide, odd.view_of(), mut group)
     }
     groups
 }
@@ -767,11 +778,12 @@ priv fn write_codes(mut b: Bits, counts: [u32], cache: u64, mut codes: [u32]) {
 }
 
 @overflow(wrap)
-priv fn put_tokens(mut b: Bits, codes: [u32], tokens: [u64]) {
+priv fn put_tokens(mut b: Bits, codes: [u32], tokens: [u8]) {
     let at = b.at
     let acc = b.acc
     let used = b.used
-    for t in tokens {
+    for i in 0..count_of(tokens) {
+        let t = token_at(tokens, i)
         let bits: u64 = 0
         let count: u64 = 0
         if t < CACHED {
@@ -795,12 +807,12 @@ priv fn put_tokens(mut b: Bits, codes: [u32], tokens: [u64]) {
                 count = rest
             }
         } else if t < COPY {
-            let c = codes[CACHE + ((t >> 32) & 1023)].to_u64()
+            let c = codes[CACHE + place_of(t)].to_u64()
             bits = c & 0xffff
             count = c >> 16
         } else {
-            let l = prefix((t >> 32) & 0xffff)
-            let d = prefix(t & 0xffffffff)
+            let l = prefix(length_of(t))
+            let d = prefix(code_of(t))
             let lc = codes[LENGTH + l.symbol].to_u64()
             bits = (lc & 0xffff) | (l.extra << (lc >> 16))
             count = (lc >> 16) + l.bits
@@ -840,7 +852,7 @@ priv fn write_small(mut b: Bits, values: [u8], w: u64) {
 /// A helper picture of `n` whole pixels, followed by `PAD` spare bytes.
 @overflow(wrap)
 priv fn write_pixels(mut b: Bits, px: [u8], n: u64, w: u64) {
-    let room: Vec<u64> = Vec.filled(n + 8, 0u64)
+    let room = tokens_for(n)
     let tokens = room.view_of_mut()
     let flat = [512u32; 2112]
     let none: Vec<u32> = []
@@ -850,11 +862,11 @@ priv fn write_pixels(mut b: Bits, px: [u8], n: u64, w: u64) {
     let made = matches(5, px, n, w, flat, DEPTH, 256, no_tiles, false, false, mut empty, mut tokens)
     bits_put(mut b, 0, 1)
     let counts = [0u32; 2112]
-    for t in tokens[0..made] { count_token(t, mut counts) }
+    for i in 0..made { count_token(token_at(tokens, i), mut counts) }
     let codes = [0u32; 2112]
     write_codes(mut b, counts, 0, mut codes)
     bits_reserve(mut b, made * 8)
-    put_tokens(mut b, codes, tokens[0..made])
+    put_tokens(mut b, codes, tokens[0..made * EACH + SPARE_BYTES])
 }
 
 /// How many tokens to leave out for each one that counts when tiles are compared, by their size.
@@ -862,7 +874,7 @@ const SPARE: [u64; 10] = [0, 0, 0, 0, 1, 3, 7, 15, 15, 15]
 
 /// Decide which tiles share Huffman codes.
 @overflow(wrap)
-priv fn plan_groups(logs: [u32], tokens: [u64], w: u64, h: u64, effort: Effort) -> Plan needs { Hands } {
+priv fn plan_groups(logs: [u32], tokens: [u8], w: u64, h: u64, effort: Effort) -> Plan needs { Hands } {
     let shift = effort.tile
     while ((w >> shift) + 1) * ((h >> shift) + 1) > 30000 { shift += 1 }
     let side: u64 = 1 << shift
@@ -871,19 +883,20 @@ priv fn plan_groups(logs: [u32], tokens: [u64], w: u64, h: u64, effort: Effort) 
     let group: Vec<u8> = Vec.filled(tiles, 0u8)
     let whole = [0u32; 2112]
     // A sample is enough to tell the kinds of symbols apart.
-    let stride: u64 = if tokens.len() > 65536 { 5 } else { 1 }
+    let stride: u64 = if count_of(tokens) > 65536 { 5 } else { 1 }
     let at: u64 = 0
-    while at < tokens.len() { count_token(tokens[at], mut whole); at += stride }
+    while at < count_of(tokens) { count_token(token_at(tokens, at), mut whole); at += stride }
     let kinds = [0u8; 2112]
     kinds_of(whole, mut kinds)
     let plain = ALPHA
     for i in ALPHA..DIST { if whole[i] > whole[plain] { plain = i } }
-    let found = Hands.kinds_of_tiles(tokens, w, h, shift, kinds, if tokens.len() * 2 > w * h && tokens.len() > 65536 { SPARE[shift] } else { 0 })
+    let found = Hands.kinds_of_tiles(tokens, w, h, shift, kinds, if count_of(tokens) * 2 > w * h && count_of(tokens) > 65536 { SPARE[shift] } else { 0 })
     let used = found.counts.view_of()
     let groups = cluster(logs, used, tiles, effort.groups, effort.rounds, kinds[plain].to_u64(), mut group.view_of_mut())
     let sums = Hands.sums_of(tokens, found.parts.view_of(), group.view_of(), groups)
     let left = if groups > 1 { settle(logs, groups, kinds, mut sums.view_of_mut(), mut group.view_of_mut()) } else { 1u64 }
-    Plan { group: move group, sums: move sums, parts: found.parts.clone(), groups: left, shift, across: tw }
+    let Kinds { counts: _, parts } = move found
+    Plan { group: move group, sums: move sums, parts: move parts, groups: left, shift, across: tw }
 }
 
 /// A plan with a single group.
@@ -891,37 +904,39 @@ priv fn no_plan() -> Plan { Plan { group: [], sums: [], parts: [], groups: 1, sh
 
 /// Turn cached pixels back into literals if the picture is smaller without a cache.
 @overflow(wrap)
-priv fn drop_cache(logs: [u32], mut tokens: [u64]) -> bool {
+priv fn drop_cache(logs: [u32], mut tokens: [u8]) -> bool {
     let with = [0u32; 2112]
     let without = [0u32; 2112]
     let cached: u64 = 0
-    for t in tokens {
+    for i in 0..count_of(tokens) {
+        let t = token_at(tokens, i)
         count_token(t, mut with)
         if t >= CACHED && t < COPY { count_token(t & 0xffffffff, mut without); cached += 1 }
         else { count_token(t, mut without) }
     }
     if cached == 0 { return true }
     if size_of(logs, without) >= size_of(logs, with) * 101 / 100 { return false }
-    for i in 0..tokens.len() {
-        let t = tokens[i]
-        if t >= CACHED && t < COPY { tokens[i] = t & 0xffffffff }
+    for i in 0..count_of(tokens) {
+        let t = token_at(tokens, i)
+        if t >= CACHED && t < COPY { set_known(mut tokens, i, 0) }
     }
     true
 }
 
 /// How many bytes these tokens take with a single Huffman group, and with a colour cache only if it helps.
 @overflow(wrap)
-priv fn guess_size(logs: [u32], tokens: [u64]) -> u64 {
+priv fn guess_size(logs: [u32], tokens: [u8]) -> u64 {
     let with = [0u32; 2112]
     let without = [0u32; 2112]
     let extra: u64 = 0
     let cached = false
-    for t in tokens {
+    for i in 0..count_of(tokens) {
+        let t = token_at(tokens, i)
         if t < CACHED { count_token(t, mut with) }
         else if t < COPY { count_token(t, mut with); count_token(t & 0xffffffff, mut without); cached = true }
         else {
             count_token(t, mut with)
-            extra += prefix((t >> 32) & 0xffff).bits + prefix(t & 0xffffffff).bits
+            extra += prefix(length_of(t)).bits + prefix(code_of(t)).bits
         }
     }
     let size = size_of(logs, with)
@@ -935,7 +950,7 @@ priv fn guess_size(logs: [u32], tokens: [u64]) -> u64 {
 
 /// The picture itself: cache size, Huffman groups, then every token.
 @overflow(wrap)
-priv fn write_picture(mut b: Bits, logs: [u32], tokens: [u64], w: u64, h: u64, cache: u64, effort: Effort) needs { Hands } {
+priv fn write_picture(mut b: Bits, logs: [u32], tokens: [u8], w: u64, h: u64, cache: u64, effort: Effort) needs { Hands } {
     bits_put(mut b, if cache > 0 { 1 } else { 0 }, 1)
     if cache > 0 { bits_put(mut b, cache, 4) }
     let plan = plan_groups(logs, tokens, w, h, effort)
@@ -958,22 +973,20 @@ priv fn write_picture(mut b: Bits, logs: [u32], tokens: [u64], w: u64, h: u64, c
         write_codes(mut b, merged[g * TABLE..(g + 1) * TABLE], cache, mut made[g * TABLE..(g + 1) * TABLE])
     }
     let table = codes.view_of()
-    for piece in Hands.coded_of(tokens, plan.parts.view_of(), group, table) { bits_join(mut b, piece) }
+    Hands.code_all_parts(mut b, tokens, plan.parts.view_of(), group, table)
 }
 
-/// The tokens of `parts` with the codes of their groups. The first one is at `from`.
+/// Code the tokens of `parts` with the codes of their groups. The first one is at `from`.
 @overflow(wrap)
-priv fn code_parts(tokens: [u64], from: u64, parts: [u64], group: [u8], table: [u32]) -> Bits {
-    let b = bits_new(if parts.len() > 0 { ((parts[parts.len() - 1] & 0xffffffff) - from) * 2 } else { 0 })
+priv fn code_parts(mut b: Bits, tokens: [u8], from: u64, parts: [u64], group: [u8], table: [u32]) {
     let i = from
     for p in parts {
         let end = p & 0xffffffff
         let at = group[p >> 32].to_u64() * TABLE
         bits_reserve(mut b, (end - i) * 16)
-        put_tokens(mut b, table[at..at + TABLE], tokens[i..end])
+        put_tokens(mut b, table[at..at + TABLE], tokens[i * EACH..end * EACH + SPARE_BYTES])
         i = end
     }
-    b
 }
 
 /// First guesses at what every symbol costs, with literals judged from every eighth row.
@@ -1005,7 +1018,7 @@ priv fn guess_prices(logs: [u32], px: [u8], w: u64, h: u64, mut price: [u32]) {
 
 /// Improve guessed prices by splitting a few bands of the picture and counting what comes out.
 @overflow(wrap)
-priv fn sample_prices(tb: u64, logs: [u32], px: [u8], w: u64, h: u64, bands: u64, rows: u64, hard: bool, photo: [u8], mut price: [u32], mut cache: [u32], mut tokens: [u64]) {
+priv fn sample_prices(tb: u64, logs: [u32], px: [u8], w: u64, h: u64, bands: u64, rows: u64, hard: bool, photo: [u8], mut price: [u32], mut cache: [u32], mut tokens: [u8]) {
     if h < bands * rows * 4 { return }
     let counts = [0u32; 2112]
     for b in 0..bands {
@@ -1015,7 +1028,7 @@ priv fn sample_prices(tb: u64, logs: [u32], px: [u8], w: u64, h: u64, bands: u64
         let tw = (w + (1 << tb) - 1) >> tb
         let marks = if photo.len() > 0 { photo[top * tw..photo.len()] } else { photo }
         let made = matches(tb, px[from..px.len()], rows * w, w, price, 4, 256, marks, false, hard, mut cache, mut tokens)
-        for t in tokens[0..made] { count_token(t, mut counts) }
+        for i in 0..made { count_token(token_at(tokens, i), mut counts) }
     }
     prices(logs, counts, mut price)
 }
@@ -1047,7 +1060,7 @@ priv fn suits_cache(tb: u64, logs: [u32], px: [u8], w: u64, h: u64, mixes: [u8])
             cache[key] = p
             if i < w || p == pixel(px, i - 1) || p == pixel(px, i - w) { continue }
             count_token(p.to_u64(), mut without)
-            count_token(if hit { CACHED | (key << 32) } else { p.to_u64() }, mut with)
+            count_token(single(p, hit), mut with)
         }
     }
     size_of(logs, without) >= size_of(logs, with) * 101 / 100
@@ -1056,7 +1069,7 @@ priv fn suits_cache(tb: u64, logs: [u32], px: [u8], w: u64, h: u64, mixes: [u8])
 /// Choose the size of the colour cache that suits the finished split and rewrite `tokens` for it.
 /// Returns its bits, 0 for no cache.
 @overflow(wrap)
-priv fn fit_cache(logs: [u32], px: [u8], mut tokens: [u64]) -> u64 {
+priv fn fit_cache(logs: [u32], px: [u8], mut tokens: [u8]) -> u64 {
     let best: u64 = 0
     let least: u64 = 1 << 62
     let middle: u64 = 0
@@ -1067,10 +1080,10 @@ priv fn fit_cache(logs: [u32], px: [u8], mut tokens: [u64]) -> u64 {
         let cache = [0u32; 1024]
         let counts = [0u32; 2112]
         let at: u64 = 0
-        for i in 0..tokens.len() {
-            let t = tokens[i]
+        for i in 0..count_of(tokens) {
+            let t = token_at(tokens, i)
             if t >= COPY {
-                let l = (t >> 32) & 0xffff
+                let l = length_of(t)
                 if turn < 7 { count_token(t, mut counts) }
                 if bits > 0 { for k in at..at + l { let p = pixel(px, k); cache[cache_key(p) >> (10 - bits)] = p } }
                 at += l
@@ -1078,10 +1091,11 @@ priv fn fit_cache(logs: [u32], px: [u8], mut tokens: [u64]) -> u64 {
             }
             let p = pixel(px, at)
             let key = cache_key(p) >> (10 - bits)
-            let made = if bits > 0 && cache[key] == p { CACHED | (key << 32) | p.to_u64() } else { p.to_u64() }
+            let known = bits > 0 && cache[key] == p
             cache[key] = p
             at += 1
-            if turn < 7 { count_token(made, mut counts) } else { tokens[i] = made }
+            if turn == 7 { set_known(mut tokens, i, if known { bits } else { 0 }) }
+            else if known { counts[CACHE + key] += 1 } else { count_token(p.to_u64(), mut counts) }
         }
         if turn < 7 {
             let size = size_of(logs, counts)
@@ -1332,7 +1346,7 @@ priv fn encode_exact(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec
     let held: Vec<u8> = Vec.with_capacity(rgba.len() + PAD)
     held.push_bytes(rgba)
     for _ in 0..PAD { held.push(0u8) }
-    provide { Alone } { encode_over(mut held.view_of_mut(), w, h, exact, level) }
+    provide { Alone } { encode_over(move held, w, h, exact, level) }
 }
 
 /// Effort 1 with a careful first split, to compare effort 2 with.
@@ -1341,7 +1355,7 @@ priv fn careful(rgba: [u8], w: u64, h: u64, exact: bool) -> Vec<u8> {
     let held: Vec<u8> = Vec.with_capacity(rgba.len() + PAD)
     held.push_bytes(rgba)
     for _ in 0..PAD { held.push(0u8) }
-    provide { Alone } { encode_at(mut held.view_of_mut(), w, h, exact, 1, false) }
+    provide { Alone } { encode_at(move held, w, h, exact, 1, false) }
 }
 
 /// The same file made by up to `most` threads.
@@ -1349,33 +1363,34 @@ priv fn encode_on(rgba: [u8], w: u64, h: u64, exact: bool, level: u32, most: u64
     let held: Vec<u8> = Vec.with_capacity(rgba.len() + PAD)
     held.push_bytes(rgba)
     for _ in 0..PAD { held.push(0u8) }
-    if level < 2 { return provide { Several(most) } { encode_at(mut held.view_of_mut(), w, h, exact, level, true) } }
+    if level < 2 { return provide { Several(most) } { encode_at(move held, w, h, exact, level, true) } }
     // As in `encode_over`, but both at once.
     let (quick, thorough) = scope {
         let task = fork { careful(rgba, w, h, exact) }
-        let all = provide { Several(most) } { encode_at(mut held.view_of_mut(), w, h, exact, level, false) }
+        let all = provide { Several(most) } { encode_at(move held, w, h, exact, level, false) }
         (std.tasks.Task.join_ok(move task), move all)
     }
     if quick.len() < thorough.len() { quick } else { thorough }
 }
 
-/// `encode` for pixels that aren't needed afterwards: it works in `held`, which has `PAD` spare bytes.
+/// `encode_exact` for pixels that aren't needed afterwards, with `PAD` spare bytes. It works in `held` and lets go of it as soon as it can.
 @overflow(wrap)
-priv fn encode_over(mut held: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec<u8> needs { Hands } {
-    if level < 2 { return encode_at(mut held, w, h, exact, level, true) }
+priv fn encode_over(move held: Vec<u8>, w: u64, h: u64, exact: bool, level: u32) -> Vec<u8> needs { Hands } {
+    if level < 2 { return encode_at(move held, w, h, exact, level, true) }
     // Searching harder doesn't always find more. What effort 1 finds is cheap to compare with.
-    let again = held.to_vec()
-    let quick = encode_at(mut again.view_of_mut(), w, h, exact, 1, false)
-    let thorough = encode_at(mut held, w, h, exact, level, false)
+    let quick = encode_at(held.clone(), w, h, exact, 1, false)
+    let thorough = encode_at(move held, w, h, exact, level, false)
     if quick.len() < thorough.len() { quick } else { thorough }
 }
 
 @overflow(wrap)
-priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, level: u32, brisk: bool) -> Vec<u8> needs { Hands } {
+priv fn encode_at(move own: Vec<u8>, w: u64, h: u64, exact: bool, level: u32, brisk: bool) -> Vec<u8> needs { Hands } {
     let n = w * h
     let effort = effort_of(level)
     effort.brisk = brisk && effort.brisk
-    let opaque = to_bgra(mut held[0..n * 4], exact)
+    let whole = own.view_of_mut()
+    let opaque = to_bgra(mut whole[0..n * 4], exact)
+    let held = own.view_of()
     let made = logs_new()
     let logs = made.table.view_of()
     let head = bits_new(64)
@@ -1407,35 +1422,38 @@ priv fn encode_at(mut held: [u8], w: u64, h: u64, exact: bool, level: u32, brisk
                 let some = Trial { w, h, across, rows: (h + 7) / 8, bands: 1 }
                 let sizes = Hands.tries_of([way, other], false, some, start.view_of(), held, places.view_of(), colours, logs, effort_of(0))
                 let better = if sizes[1].size * 85 < sizes[0].size * 100 { other } else { way }
-                if better.indexed { let _ = std.slice.copy_bytes(mut held, places) }
+                if better.indexed { let to = own.view_of_mut(); let _ = std.slice.copy_bytes(mut to, places) }
                 places = []
-                return attempt(better.tile, start.view_of(), mut held, if better.indexed { across } else { w }, h, if better.indexed { colours } else { none.view_of() }, logs, effort, better).file
+                return attempt(better.tile, start.view_of(), move own, if better.indexed { across } else { w }, h, if better.indexed { colours } else { none.view_of() }, logs, effort, better).file
             }
             return smaller_of([way, other], Trial { w, h, across, rows: h, bands: 1 }, start.view_of(), held, places.view_of(), colours, logs, effort)
         }
-        // Only one of the two is needed from here on. `held` has room for the places, which saves memory.
-        if way.indexed { let _ = std.slice.copy_bytes(mut held, places) }
+        // Only one of the two is needed from here on. The pixels came first, so what the places leave free can grow into room for tokens.
+        if way.indexed { let to = own.view_of_mut(); let _ = std.slice.copy_bytes(mut to, places) }
         places = []
         if way.indexed && way.predict == 0 && colours.len() > 16 && n <= ORDERED {
             // Places in any order do. The list takes less with similar colours next to each other.
             let order = [0u8; 256]
             let near = by_likeness(colours, mut order)
-            for i in 0..n { held[i * 4 + 1] = order[held[i * 4 + 1].to_u64()] }
-            return attempt(effort.square, start.view_of(), mut held, across, h, near.view_of(), logs, effort, way).file
+            for i in 0..across * h { own[i * 4 + 1] = order[own[i * 4 + 1].to_u64()] }
+            return attempt(effort.square, start.view_of(), move own, across, h, near.view_of(), logs, effort, way).file
         }
-        if way.indexed { return attempt(if way.predict > 0 { 4 } else { effort.square }, start.view_of(), mut held, across, h, colours, logs, effort, way).file }
-        return attempt(if way.predict > 0 { 4 } else { effort.square }, start.view_of(), mut held, w, h, none.view_of(), logs, effort, way).file
+        if way.indexed { return attempt(if way.predict > 0 { 4 } else { effort.square }, start.view_of(), move own, across, h, colours, logs, effort, way).file }
+        return attempt(if way.predict > 0 { 4 } else { effort.square }, start.view_of(), move own, w, h, none.view_of(), logs, effort, way).file
     }
     let (copies, shifted) = if level < 2 && colours.len() == 0 { repeating(held, n, w) } else { (false, false) }
     if shifted {
         // One predictor for all of it keeps the repeats.
-        return attempt(4, start.view_of(), mut held, w, h, none.view_of(), logs, effort, Way { tile: 4, green: NEVER, predict: 1, mode: 1, indexed: false, small: true, last: true }).file
+        return attempt(4, start.view_of(), move own, w, h, none.view_of(), logs, effort, Way { tile: 4, green: NEVER, predict: 1, mode: 1, indexed: false, small: true, last: true }).file
     }
-    if !small && copies { return attempt(effort.square, start.view_of(), mut held, w, h, none.view_of(), logs, effort, Way { tile: 4, green: NEVER, predict: 0, mode: 0, indexed: false, small: true, last: true }).file }
+    if !small && copies { return attempt(effort.square, start.view_of(), move own, w, h, none.view_of(), logs, effort, Way { tile: 4, green: NEVER, predict: 0, mode: 0, indexed: false, small: true, last: true }).file }
     let large = !small && level > 1
     if large { small = true }
-    if !small { return attempt(effort.square, start.view_of(), mut held, w, h, none.view_of(), logs, effort, Way { tile: 4, green: EITHER, predict: 2, mode: 0, indexed: false, small, last: true }).file }
-    if level == 0 { return attempt(4, start.view_of(), mut held, w, h, none.view_of(), logs, effort, if copies { Way { tile: 4, green: NEVER, predict: 0, mode: 0, indexed: false, small: true, last: true } } else { guess_way(logs, held, w, h) }).file }
+    if !small { return attempt(effort.square, start.view_of(), move own, w, h, none.view_of(), logs, effort, Way { tile: 4, green: EITHER, predict: 2, mode: 0, indexed: false, small, last: true }).file }
+    if level == 0 {
+        let way = if copies { Way { tile: 4, green: NEVER, predict: 0, mode: 0, indexed: false, small: true, last: true } } else { guess_way(logs, held, w, h) }
+        return attempt(4, start.view_of(), move own, w, h, none.view_of(), logs, effort, way).file
+    }
 
     // Estimates are poor for small pictures, so try everything quickly and then do the best one well.
     let thorough = level > 1
@@ -1554,7 +1572,7 @@ priv fn try_way(way: Way, whole: bool, t: Trial, start: [u8], held: [u8], places
     let list = if way.indexed { colours } else { colours[0..0] }
     if whole {
         let copy = from.to_vec()
-        return attempt(way.tile, start, mut copy.view_of_mut(), wide, t.h, list, logs, effort, way)
+        return attempt(way.tile, start, move copy, wide, t.h, list, logs, effort, way)
     }
     let band: Vec<u8> = Vec.with_capacity(t.rows * t.bands * wide * 4 + PAD)
     for k in 0..t.bands {
@@ -1562,7 +1580,7 @@ priv fn try_way(way: Way, whole: bool, t: Trial, start: [u8], held: [u8], places
         band.push_bytes(from[top..top + t.rows * wide * 4])
     }
     for _ in 0..PAD { band.push(0u8) }
-    attempt(way.tile, start, mut band.view_of_mut(), wide, t.rows * t.bands, list, logs, effort, way)
+    attempt(way.tile, start, move band, wide, t.rows * t.bands, list, logs, effort, way)
 }
 
 /// Pixels up to which the size of the list of colours matters.
@@ -1602,11 +1620,12 @@ priv fn one_mode(logs: [u32], given: [u8], w: u64, h: u64, green: u32) -> u32 {
     best
 }
 
-/// Encode `held`, the picture or its places in the palette `colours`, one way. `start` is the header.
+/// Encode `own`, the picture or its places in the palette `colours`, one way. `start` is the header.
 @overflow(wrap)
-priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [u32], logs: [u32], given: Effort, way: Way) -> Made needs { Hands } {
+priv fn attempt(tb: u64, start: [u8], move own: Vec<u8>, w: u64, h: u64, colours: [u32], logs: [u32], given: Effort, way: Way) -> Made needs { Hands } {
     let n = w * h
     let effort = given
+    let held = own.view_of_mut()
     if way.indexed && given.again == 1 { effort.depth = 8 }
     let side: u64 = 1 << tb
     let tw = (w + side - 1) >> tb
@@ -1630,8 +1649,7 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
     for v in start { bits_put(mut b, v.to_u64(), 8) }
     if colours.len() > 0 { write_palette(mut b, colours) }
 
-    let held_tokens: Vec<u64> = Vec.filled(n + 8, 0u64)
-    let tokens = held_tokens.view_of_mut()
+    let list: Vec<u8> = []
     let made: u64 = 0
     let price = [0u32; 2112]
     // Places in a palette are cheap enough without a cache.
@@ -1643,8 +1661,9 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
     for t in 0..tiles { if busy[t] != 0u8 { photos += 1 } }
     if way.predict == 2 && (given.again == 0 || given.again == 1 && photos * 4 > tiles * 3) { raw = rough_prices(tb, held, w, h, price, busy.view_of()) }
     else if way.predict == 2 {
-        made = matches(tb, held, n, w, price, effort.first, 0, busy.view_of(), true, false, mut room[0..slots], mut tokens)
-        raw = tile_prices(tb, logs, tokens[0..made], w, h, mut price)
+        list = tokens_for(n)
+        made = matches(tb, held, n, w, price, effort.first, 0, busy.view_of(), true, false, mut room[0..slots], mut list.view_of_mut())
+        raw = tile_prices(tb, logs, list.view_of()[0..made * EACH + SPARE_BYTES], w, h, mut price)
     } else { raw = Vec.filled(tiles, 0u64) }
     for t in 0..tiles { if busy[t] != 0u8 { raw[t] = 1 << 40 } }
     if way.predict < 2 { for t in 0..tiles { raw[t] = way.predict.to_u64() << 40 } }
@@ -1669,14 +1688,16 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
         }
     if predicted == 0 {
         // A code with a single symbol takes no bits, so nothing is smaller than a pixel at a time.
-        if colours.len() == 1 { literals(held, 0, n, mut tokens); made = n }
+        if colours.len() == 1 { tokens_grow_to(mut list, 0, n, n); literals(held, 0, n, mut list.view_of_mut()); made = n }
         else if copied {
-            if way.last && given.again > 0 { made = split(logs, held, w, h, price, effort, way.indexed, mut room[0..slots], mut tokens) }
+            if way.last && given.again > 0 { made = split(logs, mut own, w, h, price, effort, way.indexed, mut room[0..slots], mut list) }
             else {
+                tokens_grow_to(mut list, 0, n, n)
+                let tokens = list.view_of_mut()
                 made = if given.again == 0 && way.last { quick_split(held, n, w, price, mut room[0..slots], mut tokens) } else { matches(tb, held, n, w, price, effort.depth, if way.last { 0 } else { 256 }, modes.view_of(), false, true, mut room[0..slots], mut tokens) }
             }
         }
-        if fitted { bits = fit_cache(logs, held, mut tokens[0..made]) }
+        if fitted { let tokens = list.view_of_mut(); bits = fit_cache(logs, own, mut tokens[0..made * EACH + SPARE_BYTES]) }
     } else {
         Hands.rest_of(tb, mut held, w, h, modes.view_of(), late)
         let mixes: Vec<u8> = []
@@ -1697,23 +1718,27 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
         if !way.indexed { slots = if suits_cache(tb, logs, held, w, h, []) { 1024 } else { 0 } }
         if copied {
             if way.small { guess_prices(logs, held, w, h, mut price) }
-            if way.last && given.again > 0 { made = split(logs, held, w, h, price, effort, way.indexed, mut room[0..slots], mut tokens) }
+            if way.last && given.again > 0 { made = split(logs, mut own, w, h, price, effort, way.indexed, mut room[0..slots], mut list) }
             else {
+                tokens_grow_to(mut list, 0, n, n)
+                let tokens = list.view_of_mut()
                 made = if given.again == 0 && way.last { quick_split(held, n, w, price, mut room[0..slots], mut tokens) } else { matches(tb, held, n, w, price, effort.depth, if way.last { 0 } else { 256 }, modes.view_of(), false, true, mut room[0..slots], mut tokens) }
             }
         } else {
             let near: u64 = if given.again > 0 { 8 } else { effort.depth }
             guess_prices(logs, held, w, h, mut price)
+            tokens_grow_to(mut list, 0, n, n)
+            let tokens = list.view_of_mut()
             sample_prices(tb, logs, held, w, h, 6, 16, effort.hard, modes.view_of(), mut price, mut room[0..slots], mut tokens)
             made = if given.again == 0 && way.small && way.last { quick_split(held, n, w, price, mut room[0..slots], mut tokens) }
                 else { matches(tb, held, n, w, price, near, 256, modes.view_of(), false, effort.hard || way.small, mut room[0..slots], mut tokens) }
             effort.tile = effort.photo_tile
             for _ in 0..effort.photo_again {
-                tile_prices(tb, logs, tokens[0..made], w, h, mut price)
+                tile_prices(tb, logs, tokens[0..made * EACH + SPARE_BYTES], w, h, mut price)
                 made = matches(tb, held, n, w, price, effort.depth, 256, modes.view_of(), false, effort.hard, mut room[0..slots], mut tokens)
             }
         }
-        if fitted { bits = fit_cache(logs, held, mut tokens[0..made]) }
+        if fitted { let tokens = list.view_of_mut(); bits = fit_cache(logs, own, mut tokens[0..made * EACH + SPARE_BYTES]) }
         bits_put(mut b, 1, 1)
         bits_put(mut b, 0, 2)
         bits_put(mut b, tb - 2, 3)
@@ -1730,23 +1755,26 @@ priv fn attempt(tb: u64, start: [u8], mut held: [u8], w: u64, h: u64, colours: [
         }
     }
     bits_put(mut b, 0, 1)
-    if !way.last && effort.groups == 1 { return Made { file: [], size: b.at + guess_size(logs, tokens[0..made]) } }
+    // The tokens say it all.
+    own = []
+    let tokens = list.view_of_mut()
+    if !way.last && effort.groups == 1 { return Made { file: [], size: b.at + guess_size(logs, tokens[0..made * EACH + SPARE_BYTES]) } }
     // A fitted cache doesn't depend on whether the search had one. In larger pictures the sample that
     // asked for a cache is hardly ever wrong.
-    if !fitted && (slots == 0 || (n <= 16384 || given.again > 1) && drop_cache(logs, mut tokens[0..made])) { bits = 0 }
+    if !fitted && (slots == 0 || (n <= 16384 || given.again > 1) && drop_cache(logs, mut tokens[0..made * EACH + SPARE_BYTES])) { bits = 0 }
     if way.last && given.again > 1 {
         // See which tile size suits the Huffman groups.
         let best: Vec<u8> = []
         for tile in 3..6u64 {
             let c = Bits { out: b.out.clone(), at: b.at, acc: b.acc, used: b.used }
             effort.tile = tile
-            write_picture(mut c, logs, tokens[0..made], w, h, bits, effort)
+            write_picture(mut c, logs, tokens[0..made * EACH + SPARE_BYTES], w, h, bits, effort)
             let one = bits_finish(move c)
             if best.len() == 0 || one.len() < best.len() { best = move one }
         }
         return Made { size: best.len(), file: move best }
     }
-    write_picture(mut b, logs, tokens[0..made], w, h, bits, effort)
+    write_picture(mut b, logs, tokens[0..made * EACH + SPARE_BYTES], w, h, bits, effort)
     let file = bits_finish(move b)
     Made { size: file.len(), file: move file }
 }

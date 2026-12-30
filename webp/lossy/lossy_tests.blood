@@ -36,7 +36,7 @@ test "lossy pictures come out the same on several cores" {
     }
 }
 
-/// What `set_alpha` does, value by value.
+/// What `next_alpha` does, value by value.
 @overflow(wrap)
 priv fn plain_alpha(data: [u8], step: u64, filter: u32, w: u64, h: u64) -> Vec<u8> {
     let out: Vec<u8> = Vec.filled(w * h, 0u8)
@@ -67,7 +67,10 @@ test "alpha comes out the same as value by value" {
                         data.push(((noise >> 16) % rough).to_u8())
                     }
                     let rgba: Vec<u8> = Vec.filled(w * h * 4, 255u8)
-                    set_alpha(data, step, filter, w, h, mut rgba.view_of_mut())
+                    let a = alpha_of(data.clone(), step, filter, w)
+                    let px = rgba.view_of_mut()
+                    // A few rows at a time, as they come out of the decoder.
+                    for part in [[0u64, 1u64], [1u64, 3u64], [3u64, 9u64]] { next_alpha(mut a, w, part[1] - part[0], mut px[part[0] * w * 4..part[1] * w * 4]) }
                     let plain = plain_alpha(data, step, filter, w, h)
                     for i in 0..w * h {
                         assert rgba[i * 4 + 3] == plain[i]

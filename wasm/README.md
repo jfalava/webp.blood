@@ -1,6 +1,6 @@
 # @jfalava/webp
 
-A WebP encoder and decoder in one WebAssembly module of 174 KB after gzip, without dependencies. It runs in browsers,
+A WebP encoder and decoder in one WebAssembly module of 178 KB after gzip, without dependencies. It runs in browsers,
 workers, Node and Bun, and needs no `SharedArrayBuffer`, because each call runs on one thread. It is written in
 [Blood](https://blood-lang.org), which is pre-alpha, and so is this.
 
@@ -75,7 +75,7 @@ Compared with version 1.5.0 of `@jsquash/webp` in Node 26, which has Chromium's 
 | Decode a file of quality 95 | 0.80 s | 0.78 s |
 | Encode without loss, 11 of the pictures | 13.0 s | 5.7 s |
 | Decode those | 0.53 s | 0.39 s |
-| WebAssembly after gzip, encoder and decoder | 175 KB | 174 KB |
+| WebAssembly after gzip, encoder and decoder | 175 KB | 178 KB |
 
 At the same visual quality, lossy files are 15.7% smaller by SSIMULACRA2 and 20.8% smaller by Butteraugli, on average over
 40 pictures. Lossless files are 2.5% smaller. With `effort` 2 that becomes 3.0%, but it takes twice as long as
@@ -84,16 +84,18 @@ exceptions.
 
 ## Memory
 
-This is the most WebAssembly memory that a call took for a synthetic, noisy picture of 2400x1600, in MiB:
+This is the most WebAssembly memory that a call took for synthetic pictures of 2400x1600, in MiB. The ranges are over pictures
+with more and less noise and different kinds of transparency:
 
 | Call | `@jsquash/webp` | this |
 | --- | ---: | ---: |
-| `encode` at quality 75 | 51 | 22 |
-| `encode` at quality 95 | 74 | 50 |
-| `encode` at quality 75 with transparency | 115 to 166 | 91 to 93 |
-| `encode` without loss | 153 | 64 |
-| `decode` of a lossy file | 19 | 3 to 5 |
-| `decode` of a lossless file | 33 | 18 |
+| `encode` at quality 75 | 51 | 12 to 15 |
+| `encode` at quality 95 | 74 to 88 | 20 to 21 |
+| `encode` at quality 75 with transparency | 115 to 166 | 45 to 48 |
+| `encode` without loss | 95 to 168 | 22 to 51 |
+| `decode` of a lossy file | 16 to 19 | 3 to 6 |
+| `decode` of a lossy file with transparency | 28 | 17 to 20 |
+| `decode` of a lossless file | 33 to 43 | 16 to 23 |
 
 JavaScript needs memory as well: all pixels of such a picture take 15 MiB. A Cloudflare Worker has 128 MB for everything,
 so set `maxPixels` there.

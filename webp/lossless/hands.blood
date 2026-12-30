@@ -16,13 +16,13 @@ service Hands {
     /// Decorrelate the colours of the residuals.
     fn mixed_of(tb: u64, mut px: [u8], w: u64, h: u64, mixes: [u8]) -> ()
     /// How often every tile uses each kind of symbol, by every `skip + 1`th token.
-    fn kinds_of_tiles(tokens: [u64], w: u64, h: u64, shift: u64, kinds: [u8], skip: u64) -> Kinds
+    fn kinds_of_tiles(tokens: [u8], w: u64, h: u64, shift: u64, kinds: [u8], skip: u64) -> Kinds
     /// Find the group of Huffman codes that suits each tile best.
-    fn nearest_of(near: [u8], costs: [u8], spoilt: [u32], wide: u64, odd: [u8], mut group: [u8]) -> ()
+    fn nearest_of(near: [u8], costs: [i16], spoilt: [u32], wide: u64, odd: [u8], mut group: [u8]) -> ()
     /// The histogram of every group.
-    fn sums_of(tokens: [u64], parts: [u64], group: [u8], groups: u64) -> Vec<u32>
+    fn sums_of(tokens: [u8], parts: [u64], group: [u8], groups: u64) -> Vec<u32>
     /// The coded tokens, in pieces to join.
-    fn coded_of(tokens: [u64], parts: [u64], group: [u8], table: [u32]) -> Vec<Bits>
+    fn code_all_parts(mut b: Bits, tokens: [u8], parts: [u64], group: [u8], table: [u32]) -> ()
     /// Encode a picture in some ways: whole, or only bands of it, just for the sizes.
     fn tries_of(ways: [Way], whole: bool, t: Trial, start: [u8], held: [u8], places: [u8], colours: [u32], logs: [u32], effort: Effort) -> Vec<Made>
 }
@@ -53,13 +53,13 @@ layer Alone: Hands {
         out
     }
     fn mixed_of(tb: u64, mut px: [u8], w: u64, h: u64, mixes: [u8]) -> () { mix_colours(tb, mut px[0..w * h * 4], w, 0, mixes) }
-    fn kinds_of_tiles(tokens: [u64], w: u64, h: u64, shift: u64, kinds: [u8], skip: u64) -> Kinds {
+    fn kinds_of_tiles(tokens: [u8], w: u64, h: u64, shift: u64, kinds: [u8], skip: u64) -> Kinds {
         let (down, across) = share(shift, w, h, 1)
-        tile_kinds(tokens, Stretch { from: 0, end: tokens.len(), x: 0, y: 0 }, w, shift, across, 0, down, kinds, skip)
+        tile_kinds(tokens, Stretch { from: 0, end: count_of(tokens), x: 0, y: 0 }, w, shift, across, 0, down, kinds, skip)
     }
-    fn nearest_of(near: [u8], costs: [u8], spoilt: [u32], wide: u64, odd: [u8], mut group: [u8]) -> () { nearest(near, costs, spoilt, wide, odd, 0, mut group) }
-    fn sums_of(tokens: [u64], parts: [u64], group: [u8], groups: u64) -> Vec<u32> { group_sums(tokens, 0, parts, group, groups) }
-    fn coded_of(tokens: [u64], parts: [u64], group: [u8], table: [u32]) -> Vec<Bits> { [code_parts(tokens, 0, parts, group, table)] }
+    fn nearest_of(near: [u8], costs: [i16], spoilt: [u32], wide: u64, odd: [u8], mut group: [u8]) -> () { nearest(near, costs, spoilt, wide, odd, 0, mut group) }
+    fn sums_of(tokens: [u8], parts: [u64], group: [u8], groups: u64) -> Vec<u32> { group_sums(tokens, 0, parts, group, groups) }
+    fn code_all_parts(mut b: Bits, tokens: [u8], parts: [u64], group: [u8], table: [u32]) -> () { code_parts(mut b, tokens, 0, parts, group, table) }
     fn tries_of(ways: [Way], whole: bool, t: Trial, start: [u8], held: [u8], places: [u8], colours: [u32], logs: [u32], effort: Effort) -> Vec<Made> {
         let made: Vec<Made> = []
         for way in ways { made.push(try_alone(way, whole, t, start, held, places, colours, logs, effort)) }
@@ -131,9 +131,9 @@ layer Several(most: u64): Hands needs { std.tasks.Tasks } {
         let (rows, _) = share(tb, w, h, most)
         std.tasks.par_for_chunks_mut(mut px[0..w * h * 4], (rows << tb) * w * 4, |k: u64, mut part: [u8]| -> () { mix_colours(tb, mut part, w, (k * rows) << tb, mixes) })
     }
-    fn kinds_of_tiles(tokens: [u64], w: u64, h: u64, shift: u64, kinds: [u8], skip: u64) -> Kinds {
+    fn kinds_of_tiles(tokens: [u8], w: u64, h: u64, shift: u64, kinds: [u8], skip: u64) -> Kinds {
         let (down, across) = share(shift, w, h, 1)
-        let n = if tokens.len() < FEW_PIXELS { 1u64 } else { most }
+        let n = if count_of(tokens) < FEW_PIXELS { 1u64 } else { most }
         let rows = (down + n - 1) / n
         let list = stretches(tokens, w, h, shift, rows)
         let some = list.view_of()
@@ -145,13 +145,13 @@ layer Several(most: u64): Hands needs { std.tasks.Tasks } {
         while counts.len() < down * across * KINDS { counts.push(0u8) }
         Kinds { counts: move counts, parts: move parts }
     }
-    fn nearest_of(near: [u8], costs: [u8], spoilt: [u32], wide: u64, odd: [u8], mut group: [u8]) -> () {
+    fn nearest_of(near: [u8], costs: [i16], spoilt: [u32], wide: u64, odd: [u8], mut group: [u8]) -> () {
         if group.len() < 1000 { nearest(near, costs, spoilt, wide, odd, 0, mut group); return }
         let each = (group.len() + most - 1) / most
         std.tasks.par_for_chunks_mut(mut group, each, |k: u64, mut part: [u8]| -> () { nearest(near, costs, spoilt, wide, odd, k * each, mut part) })
     }
-    fn sums_of(tokens: [u64], parts: [u64], group: [u8], groups: u64) -> Vec<u32> {
-        let n = if tokens.len() < FEW_PIXELS { 1u64 } else { most }
+    fn sums_of(tokens: [u8], parts: [u64], group: [u8], groups: u64) -> Vec<u32> {
+        let n = if count_of(tokens) < FEW_PIXELS { 1u64 } else { most }
         let made = std.tasks.for_n_bounded<Vec<u32>>(n, most, |k: u64| -> Vec<u32> {
             let from = parts.len() * k / n
             group_sums(tokens, if from == 0 { 0 } else { parts[from - 1] & 0xffffffff }, parts[from..parts.len() * (k + 1) / n], group, groups)
@@ -160,12 +160,15 @@ layer Several(most: u64): Hands needs { std.tasks.Tasks } {
         for m in made { for i in 0..sums.len() { sums[i] += m[i] } }
         sums
     }
-    fn coded_of(tokens: [u64], parts: [u64], group: [u8], table: [u32]) -> Vec<Bits> {
-        let n = if tokens.len() < FEW_PIXELS { 1u64 } else { most }
-        std.tasks.for_n_bounded<Bits>(n, most, |k: u64| -> Bits {
-            let from = parts.len() * k / n
-            code_parts(tokens, if from == 0 { 0 } else { parts[from - 1] & 0xffffffff }, parts[from..parts.len() * (k + 1) / n], group, table)
+    fn code_all_parts(mut b: Bits, tokens: [u8], parts: [u64], group: [u8], table: [u32]) -> () {
+        if count_of(tokens) < FEW_PIXELS { code_parts(mut b, tokens, 0, parts, group, table); return }
+        let made = std.tasks.for_n_bounded<Bits>(most, most, |k: u64| -> Bits {
+            let from = parts.len() * k / most
+            let piece = bits_new(0)
+            code_parts(mut piece, tokens, if from == 0 { 0 } else { parts[from - 1] & 0xffffffff }, parts[from..parts.len() * (k + 1) / most], group, table)
+            piece
         })
+        for piece in made { bits_join(mut b, piece) }
     }
     fn tries_of(ways: [Way], whole: bool, t: Trial, start: [u8], held: [u8], places: [u8], colours: [u32], logs: [u32], effort: Effort) -> Vec<Made> {
         std.tasks.for_n_bounded<Made>(ways.len(), most, |k: u64| -> Made { try_alone(ways[k], whole, t, start, held, places, colours, logs, effort) })

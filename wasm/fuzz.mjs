@@ -51,11 +51,11 @@ function waves(width, height, clear) {
 
 // Room for a canvas, the result and JavaScript has to be left in the 128 MiB of a Worker. Limits are in MiB.
 for (const [what, clear, options, limit, decodeLimit] of [
-  ["a photo", false, {}, 23, 4],
-  ["a photo at quality 98", false, { quality: 98 }, 61, 7],
-  ["a photo with transparency", true, {}, 100, 35],
-  ["a photo with transparency, quickly", true, { effort: 0 }, 35, 35],
-  ["a lossless photo", false, { lossless: true, effort: 0 }, 63, 20],
+  ["a photo", false, {}, 17, 4],
+  ["a photo at quality 98", false, { quality: 98 }, 23, 7],
+  ["a photo with transparency", true, {}, 49, 20],
+  ["a photo with transparency, quickly", true, { effort: 0 }, 35, 20],
+  ["a lossless photo", false, { lossless: true, effort: 0 }, 44, 20],
 ]) {
   const [width, height] = [2400, 1600];
   const rgba = waves(width, height, clear);
