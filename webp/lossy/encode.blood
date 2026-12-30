@@ -561,35 +561,34 @@ priv fn try_colour(mode: u32, own: Own, n: Around, t: Tuning, r: Rates, above: N
         let c = transform(apart(std.simd.u8x16.load(own.colour, b * 16), whole_part(mode, n, x, y)), apart(std.simd.u8x16.load(own.colour, b * 16 + 16), whole_part(mode, n, x + 4, y)))
         let both = [c.a, c.b]
         for k in 0..2u64 {
-            let q = levels_of(both[k], t.colour)
-            let end = end_of(q)
             let i = 4 + (b >> 2) * 2 + k
             let j = 4 + (b >> 2) * 2 + ((b >> 1) & 1)
+            let near = (a.flags[i] + l.flags[j]).to_u64()
+            let meant = both[k]
             if !asked {
-                let c = std.simd.i16x16.to_array(both[k])
-                c[0] += made_up(a.off[i - 4], l.off[j - 4], t.colour)
-                let meant = std.simd.i16x16.from_array(c)
-                if t.refined {
-                    let levels = [0i16; 16]
-                    end = refine(meant, t.colour, t.seen_colour, r, COLOUR, 0, (a.flags[i] + l.flags[j]).to_u64(), mut levels)
-                    q = std.simd.i16x16.from_array(levels)
-                } else { q = levels_of(meant, t.colour); end = end_of(q) }
-                choice.off[b] = std.simd.i16x16.to_array(meant - q * t.colour.step)[0]
-                a.off[i - 4] = choice.off[b]
-                l.off[j - 4] = choice.off[b]
-                let some = if end > 0 { 1u8 } else { 0u8 }
-                a.flags[i] = some
-                l.flags[j] = some
+                let more = made_up(a.off[i - 4], l.off[j - 4], t.colour)
+                if more != 0 { let c = std.simd.i16x16.to_array(meant); c[0] += more; meant = std.simd.i16x16.from_array(c) }
             }
+            let levels = [0i16; 16]
+            let q = std.simd.i16x16.splat(0i16)
+            let end: u64 = 0
+            if t.refined && !asked { end = refine(meant, t.colour, t.seen_colour, r, COLOUR, 0, near, mut levels); q = std.simd.i16x16.from_array(levels) }
+            else { q = levels_of(meant, t.colour); end = end_of(q) }
             std.simd.i16x16.store_slice(q, mut choice.levels, (17 + b) * 16)
             choice.ends[17 + b] = end
+            let left = meant - q * t.colour.step
             if asked {
-                error += squared(both[k] - q * t.colour.step).to_u64() * 1024
-                rate += rate_of(r, COLOUR, std.simd.i16x16.to_array(q), 0, end, (a.flags[i] + l.flags[j]).to_u64())
-                let some = if end > 0 { 1u8 } else { 0u8 }
-                a.flags[i] = some
-                l.flags[j] = some
+                error += squared(left).to_u64() * 1024
+                rate += rate_of(r, COLOUR, std.simd.i16x16.to_array(q), 0, end, near)
+            } else {
+                let off = std.simd.i16x16.to_array(left)[0]
+                choice.off[b] = off
+                a.off[i - 4] = off
+                l.off[j - 4] = off
             }
+            let some = if end > 0 { 1u8 } else { 0u8 }
+            a.flags[i] = some
+            l.flags[j] = some
             b += 1
         }
     }

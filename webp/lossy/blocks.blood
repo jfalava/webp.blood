@@ -220,7 +220,8 @@ priv fn mixed(x: simd<i16, 8>, p: i16, y: simd<i16, 8>, q: i16, more: i32, by: i
 @derive(Copy)
 priv struct Both { a: simd<i16, 16>, b: simd<i16, 16> }
 
-@inline(always)
+/// Its callers are so large that the compiler leaves the small functions this uses out of line in them, which takes longer than one call.
+@inline(never)
 @overflow(wrap)
 priv fn transform(p: Pair, q: Pair) -> Both {
     let r = Rows { a: first_halves(p.a, q.a), b: second_halves(p.a, q.a), c: first_halves(p.b, q.b), d: second_halves(p.b, q.b) }
