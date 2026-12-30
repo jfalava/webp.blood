@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Installs what CI has, for Amp orbs. Blood's version comes from workspace.blood.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+version=$(sed -n 's/.*toolchain: "\([^"]*\)".*/\1/p' workspace.blood)
+
+if [ "$(readlink "$HOME/.blood/default")" != "toolchains/v$version" ]; then
+  echo "Blood $version"
+  installer=$(mktemp)
+  trap 'rm -f "$installer"' EXIT
+  curl -fsSLo "$installer" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+  sh "$installer" --version "$version"
+fi
+mkdir -p "$HOME/.local/bin"
+ln -sfn "$HOME/.blood/bin/blood" "$HOME/.local/bin/blood"
+grep -qs 'HOME/.local/bin' "$HOME/.profile" || echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.profile"
+export PATH="$HOME/.local/bin:$PATH"
+
+packages=()
+for pair in clang:clang wasm-ld:lld cwebp:webp valgrind:valgrind; do
+  command -v "${pair%%:*}" > /dev/null || packages+=("${pair##*:}")
+done
+if [ ${#packages[@]} -gt 0 ]; then
+  echo "Packages: ${packages[*]}"
+  sudo apt-get update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${packages[@]}" > /dev/null
+fi
+
+blood pkg fetch
