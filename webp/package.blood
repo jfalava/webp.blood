@@ -2,7 +2,7 @@
 /// No I/O, no host calls.
 Package {
     name: "webp"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: [.Scheduler]
 }

@@ -1,6 +1,6 @@
 {
   "name": "@jfalava/webp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "WebP encoder and decoder in WebAssembly, written in Blood",
   "keywords": [
     "webp",
