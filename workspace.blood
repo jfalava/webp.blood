@@ -1,1 +1,1 @@
-Workspace { members: ["webp", "convert", "cli", "wasm"], toolchain: "0.0.27" }
+Workspace { members: ["webp", "convert", "cli", "wasm"], toolchain: "0.0.28" }
