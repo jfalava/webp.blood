@@ -1,7 +1,7 @@
 /// The WebAssembly exports. They need no host imports.
 Package {
     name: "webp.wasm"
-    version: "0.3.0"
+    version: "0.3.1"
     src: "."
     entry: "webp.wasm.c_open_encoder"
     caps: [.Scheduler]
