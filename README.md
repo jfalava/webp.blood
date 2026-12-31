@@ -115,11 +115,11 @@ screenshots and textures, and none of them was used to tune the encoder.
   pictures can score up to 6 points lower.
 - Next to the edge of transparency, colors were never over 3 dB behind libwebp's in 858 files. bwebp's were in 399.
 
-**Lossless.** Files are 2.6% smaller on average in 2.0 times less CPU time. 3 of the 40 were larger, by up to 1.5%. With
-`effort` 2 files are 3.1% smaller, 1 of the 40 was larger, by 1.5%, and it takes 2.6 times as long as libwebp.
+**Lossless.** Files are 2.7% smaller on average in 2.0 times less CPU time. None of the 40 was larger. With `effort` 2
+files are 3.2% smaller, none was larger, and it takes 2.5 times as long as libwebp.
 
-Pictures of noise are the exception: a synthetic photo of smooth waves with per-pixel noise comes out 45% smaller than
-libwebp's at `effort` 1, and a synthetic screenshot of noise and flat blocks 4% larger.
+Pictures of noise, which libwebp barely compresses, do well too: a synthetic photo of smooth waves with per-pixel noise
+comes out 45% smaller than libwebp's at `effort` 1, and a synthetic screenshot 3% smaller.
 
 [The npm package's README](wasm/README.md#instead-of-jsquashwebp) compares the WebAssembly module with `@jsquash/webp`.
 

@@ -1,6 +1,6 @@
 # @jfalava/webp
 
-A WebP encoder and decoder in one WebAssembly module of 175 KB after gzip, without dependencies. It runs in browsers,
+A WebP encoder and decoder in one WebAssembly module of 176 KB after gzip, without dependencies. It runs in browsers,
 workers, Node and Bun, and needs no `SharedArrayBuffer`, because each call runs on one thread. It is written in
 [Blood](https://blood-lang.org), which is pre-alpha, and so is this.
 
@@ -73,14 +73,14 @@ Compared with version 1.5.0 of `@jsquash/webp` in Node 26, which has Chromium's 
 | Encode at quality 95 | 4.3 s | 1.7 s |
 | Decode a file of quality 75 | 0.58 s | 0.36 s |
 | Decode a file of quality 95 | 0.78 s | 0.61 s |
-| Encode without loss | 21.8 s | 8.7 s |
-| Decode a lossless file | 0.82 s | 0.61 s |
-| WebAssembly after gzip, encoder and decoder | 175 KB | 175 KB |
+| Encode without loss | 21.3 s | 6.6 s |
+| Decode a lossless file | 0.88 s | 0.59 s |
+| WebAssembly after gzip, encoder and decoder | 175 KB | 176 KB |
 
 At the same visual quality, lossy files are 15.7% smaller by SSIMULACRA2 and 20.8% smaller by Butteraugli, on average over
-40 pictures. Lossless files are 2.6% smaller. With `effort` 2 that becomes 3.1%, but it takes 2.8 times as long as
-`@jsquash/webp`. The [repository's README](https://github.com/jfalava/webp.blood#sizes-and-times) has the details and the
-exceptions.
+40 pictures. Lossless files are 2.7% smaller, and none of the 40 was larger. With `effort` 2 that becomes 3.2%, but it
+takes 2.8 times as long as `@jsquash/webp`. The [repository's README](https://github.com/jfalava/webp.blood#sizes-and-times)
+has the details and the exceptions.
 
 ## Memory
 
