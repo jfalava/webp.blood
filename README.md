@@ -4,8 +4,8 @@ A WebP encoder and decoder, lossy and lossless, written in [Blood](https://blood
 command-line tool, a WebAssembly module with no host imports, and Blood packages. It handles transparency, color
 profiles and animations.
 
-Files are smaller than from libwebp at the same visual quality, and take a third of the time to encode. See
-[Sizes and times](#sizes-and-times).
+On average, the default lossy encoder made smaller files than libwebp at the same visual quality in about a third
+of the CPU time. See [Sizes and times](#sizes-and-times).
 
 It started from Needle's [bwebp](https://github.com/needle-tools/bwebp). This is an experiment: Blood is pre-alpha, and
 so is this.
@@ -52,7 +52,7 @@ For files you don't trust, pass `maxPixels` to `decode` and `decodeFrames`.
 `webp` encodes and decodes pixels. It has no dependencies.
 
 ```sh
-blood pkg add github:jfalava/webp.blood@v0.3.1 --path webp --caps Scheduler
+blood pkg add github:jfalava/webp.blood@v0.4.0 --path webp --caps Scheduler
 ```
 
 It can use several threads, so Blood wants you to grant it the capability `.Scheduler`, even if you only use one. Give
@@ -82,7 +82,7 @@ API. Other public names can change at any time.
 first, because `webp.convert` uses it and Blood wants the grant for both.
 
 ```sh
-blood pkg add github:jfalava/webp.blood@v0.3.1 --path convert --name webp.convert --caps Scheduler
+blood pkg add github:jfalava/webp.blood@v0.4.0 --path convert --name webp.convert --caps Scheduler
 ```
 
 ## Packages
@@ -96,8 +96,18 @@ blood pkg add github:jfalava/webp.blood@v0.3.1 --path convert --name webp.conver
 
 ## Sizes and times
 
-Everything here is compared with libwebp 1.5.0 at its defaults (`-m 4`). The 40 test pictures are photos, artwork,
-screenshots and textures, and none of them was used to tune the encoder.
+**Changes in 0.4.0.** On 66 pictures from the [QOI benchmark](https://qoiformat.org/benchmark/), lossless `effort` 2
+took 62.0 seconds of WebAssembly CPU time in Node 26, down from 99.1 in 0.3.1. Files were 0.09% smaller by geometric
+mean. The default produced identical files. Effort 2 now keeps the default's file whenever it's smaller. Compared
+with `cwebp -lossless -exact` (libwebp 1.5.0), effort 2 made files 3.0% smaller by geometric mean. Six files were
+larger, by as much as 20% on an icon.
+
+At the visual quality of `cwebp -q 95`, the default lossy encoder went from 1.1% larger than libwebp to 0.3% smaller
+by SSIMULACRA2 and 0.4% smaller by Butteraugli on 14 texture crops (512×480). On one photo it got 2% larger by
+SSIMULACRA2 than in 0.3.1.
+
+**Earlier benchmarks.** These compare the encoder before 0.4.0 with libwebp 1.5.0 at its defaults (`-m 4`).
+The 40 test pictures are photos, artwork, screenshots and textures, and none of them was used to tune the encoder.
 
 **Lossy.** This is how much smaller files are at the same score, on average over scores of libwebp's qualities 75 to 95:
 

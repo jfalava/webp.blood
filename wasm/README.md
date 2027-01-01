@@ -1,6 +1,6 @@
 # @jfalava/webp
 
-A WebP encoder and decoder in one WebAssembly module of 176 KB after gzip, without dependencies. It runs in browsers,
+A WebP encoder and decoder in one WebAssembly module of 177 KB after gzip, without dependencies. It runs in browsers,
 workers, Node and Bun, and needs no `SharedArrayBuffer`, because each call runs on one thread. It is written in
 [Blood](https://blood-lang.org), which is pre-alpha, and so is this.
 
@@ -65,7 +65,10 @@ const picture = await decode(file);
 `target_size`, `target_PSNR`, `near_lossless` and `alpha_quality` throw, because leaving them out would make a different
 file than you asked for.
 
-Compared with version 1.5.0 of `@jsquash/webp` in Node 26, which has Chromium's engine, on one core of a cloud server:
+In 0.4.0, lossless `effort` 2 took 37% less CPU time than in 0.3.1 on 66 pictures in Node 26. It now keeps the
+default's file whenever it's smaller.
+
+These earlier benchmarks compare the encoder before 0.4.0 with `@jsquash/webp` 1.5.0 in Node 26 on one core:
 
 | 12 pictures, 26 megapixels in all | `@jsquash/webp` | this |
 | --- | ---: | ---: |

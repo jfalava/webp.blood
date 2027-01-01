@@ -1,7 +1,7 @@
 /// Image file in, WebP out: decodes, shrinks, turns upright and encodes. Also WebP in, PNG out.
 Package {
     name: "webp.convert"
-    version: "0.3.1"
+    version: "0.4.0"
     src: "."
     caps: [.Scheduler]
     deps: [Dep { name: "webp", caps: [.Scheduler] }, Dep { name: "image", source: .Blood }]
