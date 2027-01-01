@@ -142,8 +142,11 @@ try {
   for (const [width, height] of SIZES) {
     const pictures = [picture(width, height), picture(width, height, { texture: 60, clear: "soft" }), ...[1, 2, 3, 4, 5, 16, 17, 200].map((n) => drawing(width, height, n))];
     for (const [i, { rgba }] of pictures.entries()) {
+      let usual;
       for (const effort of [0, 1, 2]) {
         const file = encode(module, rgba, width, height, { lossless: true, exact: true, effort });
+        if (effort === 1) usual = file.length;
+        if (effort === 2) ok(file.length <= usual, `lossless ${i}, ${width}x${height}: effort 2 took ${file.length} bytes, effort 1 took ${usual}`);
         same(decoded(file, `lossless ${i}, ${width}x${height}`).rgba, rgba, `lossless ${i}, ${width}x${height}, effort ${effort}`);
       }
     }

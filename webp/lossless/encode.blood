@@ -1347,25 +1347,16 @@ priv fn encode_exact(rgba: [u8], w: u64, h: u64, exact: bool, level: u32) -> Vec
     provide { Alone } { encode_over(move held, w, h, exact, level) }
 }
 
-/// Effort 1 with a careful first split, to compare effort 2 with.
-@overflow(wrap)
-priv fn careful(rgba: [u8], w: u64, h: u64, exact: bool) -> Vec<u8> {
-    let held: Vec<u8> = Vec.with_capacity(rgba.len() + PAD)
-    held.push_bytes(rgba)
-    for _ in 0..PAD { held.push(0u8) }
-    provide { Alone } { encode_at(move held, w, h, exact, 1, false) }
-}
-
 /// The same file made by up to `most` threads.
 priv fn encode_on(rgba: [u8], w: u64, h: u64, exact: bool, level: u32, most: u64) -> Vec<u8> needs { std.tasks.Tasks } {
     let held: Vec<u8> = Vec.with_capacity(rgba.len() + PAD)
     held.push_bytes(rgba)
     for _ in 0..PAD { held.push(0u8) }
-    if level < 2 { return provide { Several(most) } { encode_at(move held, w, h, exact, level, true) } }
+    if level < 2 { return provide { Several(most) } { encode_at(move held, w, h, exact, level) } }
     // As in `encode_over`, but both at once.
     let (quick, thorough) = scope {
-        let task = fork { careful(rgba, w, h, exact) }
-        let all = provide { Several(most) } { encode_at(move held, w, h, exact, level, false) }
+        let task = fork { encode_exact(rgba, w, h, exact, 1) }
+        let all = provide { Several(most) } { encode_at(move held, w, h, exact, level) }
         (std.tasks.Task.join_ok(move task), move all)
     }
     if quick.len() < thorough.len() { quick } else { thorough }
@@ -1374,18 +1365,17 @@ priv fn encode_on(rgba: [u8], w: u64, h: u64, exact: bool, level: u32, most: u64
 /// `encode_exact` for pixels that aren't needed afterwards, with `PAD` spare bytes. It works in `held` and lets go of it as soon as it can.
 @overflow(wrap)
 priv fn encode_over(move held: Vec<u8>, w: u64, h: u64, exact: bool, level: u32) -> Vec<u8> needs { Hands } {
-    if level < 2 { return encode_at(move held, w, h, exact, level, true) }
-    // Searching harder doesn't always find more. What effort 1 finds is cheap to compare with.
-    let quick = encode_at(held.clone(), w, h, exact, 1, false)
-    let thorough = encode_at(move held, w, h, exact, level, false)
+    if level < 2 { return encode_at(move held, w, h, exact, level) }
+    // Compare with the actual default: even its greedy first split can lead to a smaller file.
+    let quick = encode_at(held.clone(), w, h, exact, 1)
+    let thorough = encode_at(move held, w, h, exact, level)
     if quick.len() < thorough.len() { quick } else { thorough }
 }
 
 @overflow(wrap)
-priv fn encode_at(move own: Vec<u8>, w: u64, h: u64, exact: bool, level: u32, brisk: bool) -> Vec<u8> needs { Hands } {
+priv fn encode_at(move own: Vec<u8>, w: u64, h: u64, exact: bool, level: u32) -> Vec<u8> needs { Hands } {
     let n = w * h
     let effort = effort_of(level)
-    effort.brisk = brisk && effort.brisk
     let whole = own.view_of_mut()
     let opaque = to_bgra(mut whole[0..n * 4], exact)
     let held = own.view_of()
