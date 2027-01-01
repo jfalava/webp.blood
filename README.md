@@ -12,8 +12,8 @@ so is this.
 
 ## Build
 
-You need Blood 0.0.29 and Clang 16 or newer. The WebAssembly build also needs `wasm-ld`, which
-`BLOOD_WASM_LD` can point to.
+You need Blood 0.0.30 and Clang 16 or newer (18 or newer on AArch64, or Apple Clang 17 or newer on
+macOS arm64). The WebAssembly build also needs `wasm-ld`, which `BLOOD_WASM_LD` can point to.
 
 ```sh
 mkdir -p out
