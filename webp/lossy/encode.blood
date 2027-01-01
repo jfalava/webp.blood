@@ -1171,7 +1171,7 @@ priv fn frame_new(bands: [Band], hidden: [u8], logs: [u32], w: u64, h: u64, qual
 
 /// The tokens of all rows, and the header.
 @overflow(wrap)
-priv fn frame_coded(f: Frame, move results: Vec<Sent>) -> Coded {
+priv fn frame_coded(f: Frame, move results: Vec<Sent>, split: bool) -> Coded {
     let across = f.across
     let down = f.down
     let index = f.index
@@ -1189,7 +1189,7 @@ priv fn frame_coded(f: Frame, move results: Vec<Sent>) -> Coded {
         skipped += results[k].skipped
         count += results[k].count
     }
-    let ways: u64 = if count > MANY { 4 } else { 1 }
+    let ways: u64 = if split && count > MANY { 4 } else { 1 }
     let names: Vec<u8> = Vec.with_capacity(across * down * 24)
     for i in 0..down { names.push_bytes(results[i].names.view_of()) }
 
@@ -1252,7 +1252,16 @@ priv fn frame_coded(f: Frame, move results: Vec<Sent>) -> Coded {
 /// The bitstream: its frame header, the first partition, which comes last in `bodies`, the sizes of
 /// the others and then those. Empty if the first partition is too large.
 @overflow(wrap)
-priv fn frame_file(bodies: [Vec<u8>], w: u64, h: u64) -> Vec<u8> {
+priv fn frame_file(f: Frame, move rows: Vec<Sent>, move bodies: Vec<Vec<u8>>, w: u64, h: u64) -> Vec<u8> {
+    // Only non-final token partitions have 24-bit lengths. If any overflows,
+    // recode the same quantized rows as one partition, including its new header.
+    for k in 0..bodies.len() - 2 {
+        if bodies[k].len() >= 1 << 24 {
+            bodies.clear()
+            bodies = code_all(frame_coded(f, move rows, false))
+            break
+        }
+    }
     let ways = bodies.len() - 1
     let head = bodies[ways].view_of()
     // The file has 19 bits for this size.
@@ -1299,7 +1308,9 @@ priv fn encode_planes(move planes: Planes, hidden: [u8], w: u64, h: u64, quality
     let bands: Vec<Band> = [Band { planes: move planes, busy: move busy, first: 0 }]
     for simple in 0..3u32 {
         let f = frame_new(bands.view_of(), hidden, logs, w, h, quality, effort, simple)
-        let out = frame_file(code_all(frame_coded(f, code_rows(f, bands.view_of(), hidden))).view_of(), w, h)
+        let c = frame_coded(f, code_rows(f, bands.view_of(), hidden), true)
+        let bodies = code_all(c)
+        let out = frame_file(f, move c.rows, move bodies, w, h)
         if out.len() > 0 { return out }
     }
     []
