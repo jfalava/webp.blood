@@ -52,7 +52,7 @@ For files you don't trust, pass `maxPixels` to `decode` and `decodeFrames`.
 `webp` encodes and decodes pixels. It has no dependencies.
 
 ```sh
-blood pkg add github:jfalava/webp.blood@v0.4.2 --path webp --caps Scheduler
+blood pkg add github:jfalava/webp.blood@v0.4.3 --path webp --caps Scheduler
 ```
 
 It can use several threads, so Blood wants you to grant it the capability `.Scheduler`, even if you only use one. Give
@@ -82,7 +82,7 @@ API. Other public names can change at any time.
 first, because `webp.convert` uses it and Blood wants the grant for both.
 
 ```sh
-blood pkg add github:jfalava/webp.blood@v0.4.2 --path convert --name webp.convert --caps Scheduler
+blood pkg add github:jfalava/webp.blood@v0.4.3 --path convert --name webp.convert --caps Scheduler
 ```
 
 ## Packages
