@@ -1,7 +1,7 @@
 /// `bwp INPUT OUTPUT.webp [QUALITY or lossless] [MAX_SIDE]`, or `bwp INPUT.webp OUTPUT.png`
 Package {
     name: "bwp"
-    version: "0.4.1"
+    version: "0.4.2"
     src: "."
     entry: "bwp.main"
     deps: [Dep { name: "webp", caps: [.Scheduler] }, Dep { name: "webp.convert", caps: [.Scheduler] }, Dep { name: "image", source: .Blood }]
