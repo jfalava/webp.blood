@@ -1068,13 +1068,57 @@ priv fn suits_cache(tb: u64, logs: [u32], px: [u8], w: u64, h: u64, mixes: [u8])
 /// Returns its bits, 0 for no cache.
 @overflow(wrap)
 priv fn fit_cache(logs: [u32], px: [u8], mut tokens: [u8]) -> u64 {
+    // Compare 1, 4, 7 and 10 bits in one walk. A cache only changes the histogram
+    // where it hits: a literal goes away and a cache symbol takes its place.
+    let caches = [0u32; 1170]
+    let hits = [[0u32; 2112]; 4]
+    let plain = [0u32; 2112]
+    let at: u64 = 0
+    for i in 0..count_of(tokens) {
+        let t = token_at(tokens, i)
+        if t >= COPY {
+            count_token(t, mut plain)
+            for k in at..at + length_of(t) {
+                let p = pixel(px, k)
+                let key = cache_key(p)
+                caches[key >> 9] = p
+                caches[2 + (key >> 6)] = p
+                caches[18 + (key >> 3)] = p
+                caches[146 + key] = p
+            }
+            at += length_of(t)
+            continue
+        }
+        let p = pixel(px, at)
+        at += 1
+        count_token(p.to_u64(), mut plain)
+        let key = cache_key(p)
+        for j in 0..4u64 {
+            let index = key >> (9 - 3 * j)
+            let slot = [0u64, 2, 18, 146][j] + index
+            if caches[slot] == p {
+                count_token(p.to_u64(), mut hits[j])
+                hits[j][CACHE + index] += 1
+            }
+            caches[slot] = p
+        }
+    }
     let best: u64 = 0
-    let least: u64 = 1 << 62
-    let middle: u64 = 0
-    for turn in 0..8u64 {
-        // Every third size, then those beside the best. The last turn rewrites the tokens.
-        if turn == 5 { middle = best }
-        let bits = if turn == 0 { 0u64 } else if turn < 5 { turn * 3 - 2 } else if turn == 5 && middle > 1 { middle - 1 } else if turn == 6 && middle > 0 && middle < 10 { middle + 1 } else { best }
+    let least = size_of(logs, plain)
+    for j in 0..4u64 {
+        for i in 0..CACHE { hits[j][i] = plain[i] - hits[j][i] }
+        let size = size_of(logs, hits[j])
+        if size < least { least = size; best = 1 + j * 3 }
+    }
+    if best == 0 {
+        for i in 0..count_of(tokens) { if token_at(tokens, i) < COPY { set_known(mut tokens, i, 0) } }
+        return 0
+    }
+    // Try the neighbouring sizes, then rewrite the tokens once.
+    let middle = best
+    for turn in 0..3u64 {
+        if turn == 0 && middle == 1 || turn == 1 && middle == 10 { continue }
+        let bits = if turn == 0 { middle - 1 } else if turn == 1 { middle + 1 } else { best }
         let cache = [0u32; 1024]
         let counts = [0u32; 2112]
         let at: u64 = 0
@@ -1082,20 +1126,20 @@ priv fn fit_cache(logs: [u32], px: [u8], mut tokens: [u8]) -> u64 {
             let t = token_at(tokens, i)
             if t >= COPY {
                 let l = length_of(t)
-                if turn < 7 { count_token(t, mut counts) }
-                if bits > 0 { for k in at..at + l { let p = pixel(px, k); cache[cache_key(p) >> (10 - bits)] = p } }
+                if turn < 2 { count_token(t, mut counts) }
+                for k in at..at + l { let p = pixel(px, k); cache[cache_key(p) >> (10 - bits)] = p }
                 at += l
                 continue
             }
             let p = pixel(px, at)
             let key = cache_key(p) >> (10 - bits)
-            let known = bits > 0 && cache[key] == p
+            let known = cache[key] == p
             cache[key] = p
             at += 1
-            if turn == 7 { set_known(mut tokens, i, if known { bits } else { 0 }) }
+            if turn == 2 { set_known(mut tokens, i, if known { bits } else { 0 }) }
             else if known { counts[CACHE + key] += 1 } else { count_token(p.to_u64(), mut counts) }
         }
-        if turn < 7 {
+        if turn < 2 {
             let size = size_of(logs, counts)
             if size < least { least = size; best = bits }
         }
@@ -1554,17 +1598,20 @@ priv fn encode_at(move own: Vec<u8>, w: u64, h: u64, exact: bool, level: u32) ->
     // Bands have fewer copies to offer than the whole picture, which only counts without predicting.
     if !thorough && colours.len() > 16 && chosen[0].predict > 0 && guess_places(logs, held, places.view_of(), w, h, colours, true).2 { chosen.push(Way { tile: 4, green: NEVER, predict: 0, mode: 0, indexed: true, small, last: true }) }
     if large {
-        // Predicting only what looks like a photo, or everything with small squares, are both hard to judge by a part. Encoding all of the
-        // picture quickly tells which is best.
         chosen.push(Way { tile: 4, green: EITHER, predict: 2, mode: 0, indexed: false, small: false, last: true })
         chosen.push(Way { tile: 5, green: EITHER, predict: 2, mode: 0, indexed: false, small: false, last: true })
         chosen.push(Way { tile: 3, green: EITHER, predict: 1, mode: 0, indexed: false, small: true, last: true })
-        let fast = effort_of(1)
-        fast.again = 1
-        let sizes = Hands.tries_of(chosen, true, t, start.view_of(), held, places.view_of(), colours, logs, fast)
+        // In flat pictures long copies matter more than the sampled bands can tell. Elsewhere
+        // judge the bands with the final search instead of coding the whole picture each way.
+        let whole = flat(held, w, h)
+        let trial = effort
+        if whole { trial = effort_of(1); trial.again = 1 }
+        let sizes = Hands.tries_of(chosen, whole, t, start.view_of(), held, places.view_of(), colours, logs, trial)
         let k: u64 = 0
         for i in 1..sizes.len() { if sizes[i].size < sizes[k].size { k = i } }
-        return try_way(chosen[k], true, t, start.view_of(), held, places.view_of(), colours, logs, effort).file
+        let best = try_way(chosen[k], true, t, start.view_of(), held, places.view_of(), colours, logs, effort)
+        if whole && sizes[k].size < best.size { return sizes[k].file.clone() }
+        return best.file
     }
     if chosen.len() == 1 { try_way(chosen[0], true, t, start.view_of(), held, places.view_of(), colours, logs, effort).file } else { smaller_of(chosen.view_of(), t, start.view_of(), held, places.view_of(), colours, logs, effort) }
 }
