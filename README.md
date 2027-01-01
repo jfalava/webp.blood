@@ -12,7 +12,7 @@ so is this.
 
 ## Build
 
-You need Blood 0.0.28 and Clang 16 or newer. The WebAssembly build also needs `wasm-ld`, which
+You need Blood 0.0.29 and Clang 16 or newer. The WebAssembly build also needs `wasm-ld`, which
 `BLOOD_WASM_LD` can point to.
 
 ```sh

@@ -1,6 +1,6 @@
 # @jfalava/webp
 
-A WebP encoder and decoder in one WebAssembly module of 177 KB after gzip, without dependencies. It runs in browsers,
+A WebP encoder and decoder in one WebAssembly module of 174 KB after gzip, without dependencies. It runs in browsers,
 workers, Node and Bun, and needs no `SharedArrayBuffer`, because each call runs on one thread. It is written in
 [Blood](https://blood-lang.org), which is pre-alpha, and so is this.
 
