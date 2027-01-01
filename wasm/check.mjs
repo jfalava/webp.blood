@@ -180,6 +180,30 @@ try {
   }
 
   {
+    // Noise in every fourth macroblock row makes the first token partition too big for its 24-bit length.
+    const side = 7808;
+    let seed = 123456;
+    const rows = (y, n) => {
+      const rgba = new Uint8Array(side * n * 4);
+      for (let i = 3; i < rgba.length; i += 4) rgba[i] = 255;
+      for (let row = 0; row < n; row++) {
+        if ((y + row) % 64 >= 16) continue;
+        for (let i = row * side * 4; i < (row + 1) * side * 4; i++) {
+          if (i % 4 === 3) continue;
+          seed ^= seed << 13;
+          seed ^= seed >>> 17;
+          seed ^= seed << 5;
+          rgba[i] = seed;
+        }
+      }
+      return rgba;
+    };
+    writeFileSync(at("a.webp"), encode(module, rows, side, side, { quality: 100 }));
+    run("dwebp", ["-quiet", at("a.webp")]);
+    checked("a token partition too large for its size field");
+  }
+
+  {
     const icc = Buffer.from(Array.from({ length: 333 }, (_, i) => (i * 31) & 255));
     const { rgba, width, height } = picture(40, 30, { clear: "soft" });
     for (const lossless of [false, true]) {

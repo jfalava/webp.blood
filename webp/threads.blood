@@ -101,7 +101,7 @@ priv fn encode_lossy_on(rgba: [u8], w: u64, h: u64, quality: f32, effort: u32, h
     let bands = made_.view_of()
     for simple in 0..3u32 {
         let f = frame_new(bands, hidden, logs, w, h, quality, effort, simple)
-        let c = frame_coded(f, rows_on(f, bands, hidden, n))
+        let c = frame_coded(f, rows_on(f, bands, hidden, n), true)
         let bodies: Vec<Vec<u8>> = []
         if c.ways == 1 { bodies = code_all(c) } else {
             let k = if n > 4 { 4u64 } else { n }
@@ -109,7 +109,7 @@ priv fn encode_lossy_on(rgba: [u8], w: u64, h: u64, quality: f32, effort: u32, h
             for p in 0..4u64 { bodies.push(shares[p % k][p / k].view_of().to_vec()) }
             bodies.push(shares[0][shares[0].len() - 1].view_of().to_vec())
         }
-        let out = frame_file(bodies.view_of(), w, h)
+        let out = frame_file(f, move c.rows, move bodies, w, h)
         if out.len() > 0 { return out }
     }
     []
